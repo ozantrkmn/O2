@@ -1,4 +1,4 @@
-package com.example.agent.plugin.ui;
+package com.o2.agent.plugin.ui;
 
 import com.intellij.openapi.project.DumbAware;
 import com.intellij.openapi.project.Project;

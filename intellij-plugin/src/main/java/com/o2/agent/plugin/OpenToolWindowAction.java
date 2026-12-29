@@ -1,4 +1,4 @@
-package com.example.agent.plugin;
+package com.o2.agent.plugin;
 
 import com.intellij.openapi.actionSystem.ActionUpdateThread;
 import com.intellij.openapi.actionSystem.AnAction;

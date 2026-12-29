@@ -1,12 +1,12 @@
-package com.example.agent.plugin.ui;
+package com.o2.agent.plugin.ui;
 
-import com.example.agent.plugin.AgentConfigurable;
-import com.example.agent.plugin.AgentSettings;
-import com.example.agent.plugin.engine.AgentCallback;
-import com.example.agent.plugin.engine.ChatHistoryStore;
-import com.example.agent.plugin.engine.OpenAiClient;
-import com.example.agent.plugin.engine.StandaloneCodingAgent;
-import com.example.agent.plugin.engine.WorkspaceFileService;
+import com.o2.agent.plugin.AgentConfigurable;
+import com.o2.agent.plugin.AgentSettings;
+import com.o2.agent.plugin.engine.AgentCallback;
+import com.o2.agent.plugin.engine.ChatHistoryStore;
+import com.o2.agent.plugin.engine.OpenAiClient;
+import com.o2.agent.plugin.engine.StandaloneCodingAgent;
+import com.o2.agent.plugin.engine.WorkspaceFileService;
 import com.intellij.diff.DiffContentFactory;
 import com.intellij.diff.DiffManager;
 import com.intellij.diff.contents.DiffContent;
@@ -244,7 +244,7 @@ public final class AgentPanel extends JPanel implements Disposable {
         topBar.add(modelCombo, BorderLayout.CENTER);
         topBar.add(topRightButtons, BorderLayout.EAST);
 
-        // Active chat title strip (click title to open chat history; quick font zoom on right)
+        // Active chat title strip (click title to open chat history; plugin version & switcher on right)
         JPanel titleStrip = new JPanel(new BorderLayout(6, 0));
         titleStrip.setBorder(new CompoundBorder(
                 BorderFactory.createMatteBorder(0, 0, 1, 0, JBColor.border()),
@@ -262,14 +262,14 @@ public final class AgentPanel extends JPanel implements Disposable {
             }
         });
 
-        JPanel titleRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
+        JPanel titleRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         titleRight.setOpaque(false);
 
-        JButton fontDownBtn = compactTextButton("A−", "Decrease chat font size");
-        fontDownBtn.addActionListener(e -> adjustChatFontSize(-1));
-
-        JButton fontUpBtn = compactTextButton("A+", "Increase chat font size");
-        fontUpBtn.addActionListener(e -> adjustChatFontSize(1));
+        String pluginVersion = AgentSettings.getPluginVersion();
+        JBLabel versionLabel = new JBLabel("v" + pluginVersion);
+        versionLabel.setForeground(MUTED_TEXT);
+        versionLabel.setFont(getChatSmallFont());
+        versionLabel.setToolTipText("O2 Plugin v" + pluginVersion);
 
         JBLabel switchHint = new JBLabel("Chats ▾");
         switchHint.setForeground(MUTED_TEXT);
@@ -282,9 +282,10 @@ public final class AgentPanel extends JPanel implements Disposable {
             }
         });
 
-        titleRight.add(fontDownBtn);
-        titleRight.add(fontUpBtn);
-        titleRight.add(Box.createHorizontalStrut(4));
+        titleRight.add(versionLabel);
+        titleRight.add(new JBLabel("·") {{
+            setForeground(MUTED_TEXT);
+        }});
         titleRight.add(switchHint);
 
         titleStrip.add(chatTitleLabel, BorderLayout.CENTER);
@@ -952,7 +953,7 @@ public final class AgentPanel extends JPanel implements Disposable {
         String apiKey = AgentSettings.getInstance().getApiKey();
         String msg = apiKey.isEmpty()
                 ? "**Welcome to O2!**\n\nClick the **Settings** icon in the top-right to configure your API key and endpoint, then ask anything about your project."
-                : "**Ready to help** with `" + project.getName() + "`.\n\n- Type `@` to attach project files\n- Use **A− / A+** above to adjust chat font size\n- Click **Chats ▾** to switch between saved conversations";
+                : "**Ready to help** with `" + project.getName() + "`.\n\n- Type `@` to attach project files\n- Adjust chat font size and auto-approve defaults in **Settings**\n- Click **Chats ▾** to switch between saved conversations";
         addMessageCard("O2", msg, ASSISTANT_BG, ACCENT_BLUE, false);
     }
 
@@ -1570,18 +1571,6 @@ public final class AgentPanel extends JPanel implements Disposable {
         return Math.min(size, AgentSettings.MAX_CHAT_FONT_SIZE);
     }
 
-    private void adjustChatFontSize(int delta) {
-        int updated = Math.max(
-                AgentSettings.MIN_CHAT_FONT_SIZE,
-                Math.min(AgentSettings.MAX_CHAT_FONT_SIZE, chatFontSize + delta));
-        if (updated == chatFontSize) {
-            return;
-        }
-        chatFontSize = updated;
-        AgentSettings.getInstance().getState().chatFontSize = updated;
-        applyTypographyUpdates();
-    }
-
     private void syncSettingsToUi() {
         AgentSettings.State s = AgentSettings.getInstance().getState();
         autoApproveEdits.set(s.autoApproveEdits);
@@ -1725,15 +1714,6 @@ public final class AgentPanel extends JPanel implements Disposable {
         btn.setToolTipText(tooltip);
         btn.setPreferredSize(new Dimension(28, 28));
         btn.setFocusable(false);
-        return btn;
-    }
-
-    private static JButton compactTextButton(String label, String tooltip) {
-        JButton btn = new JButton(label);
-        btn.setToolTipText(tooltip);
-        btn.setFocusable(false);
-        btn.setMargin(JBUI.insets(1, 5));
-        btn.setFont(UIUtil.getLabelFont().deriveFont(Font.BOLD, JBUI.scaleFontSize(11f)));
         return btn;
     }
 

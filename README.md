@@ -40,7 +40,7 @@ O2/
     ├── gradlew / gradlew.bat     # Gradle wrapper
     └── src/
         ├── main/
-        │   ├── java/com/example/agent/plugin/
+        │   ├── java/com/o2/agent/plugin/
         │   │   ├── AgentConfigurable.java            # Settings UI
         │   │   ├── AgentSettings.java                # Persistent settings & PasswordSafe
         │   │   ├── OpenSettingsAction.java           # Tools menu action
@@ -52,7 +52,7 @@ O2/
         │       ├── META-INF/pluginIcon.svg           # Plugin icon
         │       └── icons/                            # Light & dark sidebar icons
         └── test/
-            └── java/com/example/agent/plugin/engine/ # JUnit 5 tests
+            └── java/com/o2/agent/plugin/engine/ # JUnit 5 tests
 ```
 
 ---

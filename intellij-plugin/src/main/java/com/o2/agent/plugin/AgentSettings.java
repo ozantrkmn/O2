@@ -1,13 +1,16 @@
-package com.example.agent.plugin;
+package com.o2.agent.plugin;
 
 import com.intellij.credentialStore.CredentialAttributes;
 import com.intellij.credentialStore.CredentialAttributesKt;
+import com.intellij.ide.plugins.IdeaPluginDescriptor;
+import com.intellij.ide.plugins.PluginManagerCore;
 import com.intellij.ide.passwordSafe.PasswordSafe;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.components.PersistentStateComponent;
 import com.intellij.openapi.components.Service;
 import com.intellij.openapi.components.State;
 import com.intellij.openapi.components.Storage;
+import com.intellij.openapi.extensions.PluginId;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -18,6 +21,7 @@ import org.jetbrains.annotations.Nullable;
 )
 public final class AgentSettings implements PersistentStateComponent<AgentSettings.State> {
 
+    public static final String PLUGIN_ID = "com.o2.coding-agent";
     public static final String DEFAULT_BASE_URL = "https://api.openai.com/v1";
     public static final String DEFAULT_MODEL = "gpt-4o";
     public static final int DEFAULT_TIMEOUT_SECONDS = 1200;
@@ -66,6 +70,17 @@ public final class AgentSettings implements PersistentStateComponent<AgentSettin
                 credentialAttributes(),
                 normalized.isEmpty() ? null : normalized
         );
+    }
+
+    public static String getPluginVersion() {
+        try {
+            IdeaPluginDescriptor descriptor = PluginManagerCore.getPlugin(PluginId.getId(PLUGIN_ID));
+            if (descriptor != null && descriptor.getVersion() != null && !descriptor.getVersion().isBlank()) {
+                return descriptor.getVersion().trim();
+            }
+        } catch (Exception ignored) {
+        }
+        return "dev";
     }
 
     private static CredentialAttributes credentialAttributes() {

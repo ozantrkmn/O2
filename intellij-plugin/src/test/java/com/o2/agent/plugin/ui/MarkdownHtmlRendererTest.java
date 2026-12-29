@@ -1,4 +1,4 @@
-package com.example.agent.plugin.ui;
+package com.o2.agent.plugin.ui;
 
 import org.junit.jupiter.api.Test;
 

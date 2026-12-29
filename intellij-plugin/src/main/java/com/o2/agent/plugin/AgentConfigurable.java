@@ -1,6 +1,6 @@
-package com.example.agent.plugin;
+package com.o2.agent.plugin;
 
-import com.example.agent.plugin.engine.OpenAiClient;
+import com.o2.agent.plugin.engine.OpenAiClient;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.options.ConfigurationException;
 import com.intellij.openapi.options.SearchableConfigurable;
@@ -28,7 +28,7 @@ import java.util.Objects;
 
 public final class AgentConfigurable implements SearchableConfigurable {
 
-    public static final String ID = "com.example.agent.plugin.settings";
+    public static final String ID = "com.o2.agent.plugin.settings";
 
     private JBTextField baseUrlField;
     private JBPasswordField apiKeyField;
@@ -80,7 +80,11 @@ public final class AgentConfigurable implements SearchableConfigurable {
         buttonRow.setBorder(JBUI.Borders.emptyTop(6));
         buttonRow.add(testButton);
 
+        JBLabel versionValue = new JBLabel("v" + AgentSettings.getPluginVersion());
+        versionValue.setForeground(JBColor.GRAY);
+
         JPanel form = FormBuilder.createFormBuilder()
+                .addLabeledComponent(new JBLabel("Plugin version:"), versionValue, 1, false)
                 .addLabeledComponent(new JBLabel("API Base URL:"), baseUrlField, 1, false)
                 .addLabeledComponent(new JBLabel("API Key:"), apiKeyField, 1, false)
                 .addLabeledComponent(new JBLabel("Default model:"), defaultModelCombo, 1, false)

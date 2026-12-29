@@ -7,19 +7,19 @@
 
     <extensions defaultExtensionNs="com.intellij">
         <applicationService
-                serviceImplementation="com.example.agent.plugin.AgentSettings"/>
+                serviceImplementation="com.o2.agent.plugin.AgentSettings"/>
 
         <applicationConfigurable
                 parentId="tools"
-                instance="com.example.agent.plugin.AgentConfigurable"
-                id="com.example.agent.plugin.settings"
+                instance="com.o2.agent.plugin.AgentConfigurable"
+                id="com.o2.agent.plugin.settings"
                 displayName="O2"/>
 
         <toolWindow
                 id="O2"
                 anchor="right"
                 icon="/icons/agentToolWindow.svg"
-                factoryClass="com.example.agent.plugin.ui.AgentToolWindowFactory"
+                factoryClass="com.o2.agent.plugin.ui.AgentToolWindowFactory"
                 canCloseContents="false"/>
 
         <notificationGroup
@@ -28,17 +28,17 @@
     </extensions>
 
     <actions>
-        <group id="com.example.agent.plugin.ToolsGroup"
+        <group id="com.o2.agent.plugin.ToolsGroup"
                text="O2"
                icon="/icons/agentToolWindow.svg"
                popup="true">
             <add-to-group group-id="ToolsMenu" anchor="last"/>
-            <action id="com.example.agent.plugin.OpenToolWindowAction"
-                    class="com.example.agent.plugin.OpenToolWindowAction"
+            <action id="com.o2.agent.plugin.OpenToolWindowAction"
+                    class="com.o2.agent.plugin.OpenToolWindowAction"
                     text="Open O2"
                     description="Open the O2 sidebar"/>
-            <action id="com.example.agent.plugin.ConfigureAction"
-                    class="com.example.agent.plugin.OpenSettingsAction"
+            <action id="com.o2.agent.plugin.ConfigureAction"
+                    class="com.o2.agent.plugin.OpenSettingsAction"
                     text="Settings..."
                     description="Configure O2 API key, endpoint, and model"/>
         </group>
