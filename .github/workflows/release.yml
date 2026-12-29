@@ -1,0 +1,88 @@
+name: Release O2 Plugin
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: intellij-plugin
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Run tests and build plugin
+        run: ./gradlew clean test buildPlugin
+
+      - name: Read plugin metadata and generate updatePlugins.xml
+        id: meta
+        run: |
+          VERSION=$(grep '^pluginVersion' gradle.properties | cut -d'=' -f2 | tr -d '[:space:]')
+          SINCE_BUILD=$(grep '^pluginSinceBuild' gradle.properties | cut -d'=' -f2 | tr -d '[:space:]')
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            TAG="v${VERSION}"
+          fi
+          ZIP_FILE="build/distributions/o2-plugin-${VERSION}.zip"
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "Expected plugin archive not found: $ZIP_FILE"
+            exit 1
+          fi
+
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/o2-plugin-${VERSION}.zip"
+
+          sed 's/^          //' > build/distributions/updatePlugins.xml <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plugins>
+            <plugin id="com.o2.coding-agent"
+                    url="${DOWNLOAD_URL}"
+                    version="${VERSION}">
+              <idea-version since-build="${SINCE_BUILD}"/>
+              <name>O2</name>
+              <vendor>O2</vendor>
+              <description><![CDATA[
+                O2 — Standalone agentic coding assistant for IntelliJ IDEA 2026.2+ powered by OpenAI-compatible models.
+                <ul>
+                  <li>Dedicated <b>O2</b> sidebar Tool Window with its own exclusive icon.</li>
+                  <li>Autonomous multi-step coding tools: project search, file read/edit/write with fuzzy matching, and workspace command execution.</li>
+                  <li>Inline approval controls with native IntelliJ side-by-side <b>View Diff</b>, live model switching, active editor attachment, and secure <code>PasswordSafe</code> API key storage.</li>
+                </ul>
+              ]]></description>
+            </plugin>
+          </plugins>
+          EOF
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "zip_path=intellij-plugin/${ZIP_FILE}" >> "$GITHUB_OUTPUT"
+          echo "xml_path=intellij-plugin/build/distributions/updatePlugins.xml" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: O2 v${{ steps.meta.outputs.version }}
+          generate_release_notes: true
+          files: |
+            ${{ steps.meta.outputs.zip_path }}
+            ${{ steps.meta.outputs.xml_path }}

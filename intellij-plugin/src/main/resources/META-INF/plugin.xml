@@ -1,0 +1,46 @@
+<idea-plugin>
+    <id>com.o2.coding-agent</id>
+    <name>O2</name>
+    <vendor>O2</vendor>
+
+    <depends>com.intellij.modules.platform</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <applicationService
+                serviceImplementation="com.example.agent.plugin.AgentSettings"/>
+
+        <applicationConfigurable
+                parentId="tools"
+                instance="com.example.agent.plugin.AgentConfigurable"
+                id="com.example.agent.plugin.settings"
+                displayName="O2"/>
+
+        <toolWindow
+                id="O2"
+                anchor="right"
+                icon="/icons/agentToolWindow.svg"
+                factoryClass="com.example.agent.plugin.ui.AgentToolWindowFactory"
+                canCloseContents="false"/>
+
+        <notificationGroup
+                id="O2"
+                displayType="BALLOON"/>
+    </extensions>
+
+    <actions>
+        <group id="com.example.agent.plugin.ToolsGroup"
+               text="O2"
+               icon="/icons/agentToolWindow.svg"
+               popup="true">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <action id="com.example.agent.plugin.OpenToolWindowAction"
+                    class="com.example.agent.plugin.OpenToolWindowAction"
+                    text="Open O2"
+                    description="Open the O2 sidebar"/>
+            <action id="com.example.agent.plugin.ConfigureAction"
+                    class="com.example.agent.plugin.OpenSettingsAction"
+                    text="Settings..."
+                    description="Configure O2 API key, endpoint, and model"/>
+        </group>
+    </actions>
+</idea-plugin>

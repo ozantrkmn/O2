@@ -1,0 +1,753 @@
+package com.example.agent.plugin.engine;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public final class StandaloneCodingAgent {
+
+    private static final int MAX_STEPS = 30;
+    private static final Pattern AT_FILE_PATTERN =
+            Pattern.compile("@(?:file:)?([A-Za-z0-9_./\\\\-]+\\.[A-Za-z0-9]+)");
+
+    private static final String SYSTEM_PROMPT = """
+        You are an autonomous software engineering agent running inside IntelliJ IDEA.
+
+        You solve tasks step-by-step using the provided tools:
+        - search_files: Fast text or regex search across the project (or a subdirectory). Always use this first to find usages of classes, methods, fields, or SQL columns.
+        - list_files: List files in a directory.
+        - read_file: Read a file's contents with line numbers (optionally with start_line and end_line for large files).
+        - edit_file: Modify an existing file by replacing exact code blocks. Pass either "old_text"+"new_text" or a "changes" array for multiple edits in one call.
+        - write_file: Create a new file or overwrite a small file.
+        - run_command: Execute a shell command in the workspace (e.g., mvn test-compile, mvn test, git status, git diff). Requires user approval.
+        - finish: Complete the task and present a clear summary of all changes made.
+
+        WORKFLOW & RULES:
+        - Always search with search_files rather than guessing file paths.
+        - Before editing or overwriting an existing file, read it first (files pre-loaded via @file are already read).
+        - Note: read_file output prefixes lines with "<line_number> | ". Do NOT include the "<line_number> | " prefix in edit_file's old_text or new_text.
+        - Keep old_text minimal yet unique (enough surrounding lines so it matches only once in the file).
+        - After making Java/Maven code changes, consider running a targeted compile or test via run_command to verify your changes.
+        - If native tool calling is unavailable, respond with ONLY a single valid JSON object (no markdown fences) matching one of these schemas:
+          {"thought":"...","action":"search_files","query":"...","path":"."}
+          {"thought":"...","action":"list_files","path":"."}
+          {"thought":"...","action":"read_file","path":"...","start_line":1,"end_line":200}
+          {"thought":"...","action":"edit_file","path":"...","reason":"...","changes":[{"old_text":"...","new_text":"..."}]}
+          {"thought":"...","action":"write_file","path":"...","content":"...","reason":"..."}
+          {"thought":"...","action":"run_command","command":"...","cwd":".","reason":"..."}
+          {"thought":"...","action":"finish","message":"..."}
+        """;
+
+    private final Path projectRoot;
+    private final WorkspaceFileService files;
+    private final ContextManager contextManager;
+    private final CommandRunner commandRunner;
+    private final JsonArray toolDefinitions;
+
+    private final List<JsonObject> messages = new ArrayList<>();
+    private final Set<Path> readFiles = new HashSet<>();
+
+    public StandaloneCodingAgent(Path projectRoot) {
+        this(projectRoot, new WorkspaceFileService(), new ContextManager(), new CommandRunner());
+    }
+
+    public StandaloneCodingAgent(
+            Path projectRoot,
+            WorkspaceFileService files,
+            ContextManager contextManager,
+            CommandRunner commandRunner) {
+        this.projectRoot = projectRoot.toAbsolutePath().normalize();
+        this.files = files;
+        this.contextManager = contextManager;
+        this.commandRunner = commandRunner;
+        this.toolDefinitions = buildToolDefinitions();
+        reset();
+    }
+
+    public synchronized void reset() {
+        messages.clear();
+        readFiles.clear();
+        messages.add(contextManager.createMessage("system", SYSTEM_PROMPT));
+    }
+
+    public synchronized List<JsonObject> exportMessages() {
+        List<JsonObject> copy = new ArrayList<>(messages.size());
+        for (JsonObject msg : messages) {
+            copy.add(msg.deepCopy());
+        }
+        return copy;
+    }
+
+    public synchronized List<String> exportReadFiles() {
+        List<String> rels = new ArrayList<>(readFiles.size());
+        for (Path p : readFiles) {
+            try {
+                if (p.startsWith(projectRoot)) {
+                    rels.add(projectRoot.relativize(p).toString().replace('\\', '/'));
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return rels;
+    }
+
+    public synchronized void restoreState(List<JsonObject> savedMessages, List<String> savedReadFiles) {
+        messages.clear();
+        readFiles.clear();
+        if (savedMessages == null || savedMessages.isEmpty()) {
+            messages.add(contextManager.createMessage("system", SYSTEM_PROMPT));
+        } else {
+            boolean hasSystem = "system".equals(OpenAiClient.getString(savedMessages.get(0), "role"));
+            if (!hasSystem) {
+                messages.add(contextManager.createMessage("system", SYSTEM_PROMPT));
+            }
+            for (JsonObject msg : savedMessages) {
+                messages.add(msg.deepCopy());
+            }
+        }
+        if (savedReadFiles != null) {
+            for (String rel : savedReadFiles) {
+                try {
+                    Path p = files.resolvePath(projectRoot, rel);
+                    if (Files.exists(p)) {
+                        readFiles.add(p);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    public synchronized void runTurn(
+            LlmClient llm,
+            String modelName,
+            String userPrompt,
+            List<Path> attachedFiles,
+            AgentCallback callback) {
+
+        StringBuilder attachedContext = new StringBuilder();
+
+        if (attachedFiles != null) {
+            for (Path p : attachedFiles) {
+                if (p != null) {
+                    try {
+                        Path norm = p.toAbsolutePath().normalize();
+                        if (norm.startsWith(projectRoot)) {
+                            String rel = projectRoot.relativize(norm).toString().replace('\\', '/');
+                            autoAttachFile(rel, attachedContext);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+
+        Matcher matcher = AT_FILE_PATTERN.matcher(userPrompt);
+        while (matcher.find()) {
+            autoAttachFile(matcher.group(1), attachedContext);
+        }
+
+        StringBuilder initialTurnInput = new StringBuilder();
+        if (messages.size() <= 1) {
+            initialTurnInput.append("WORKSPACE ROOT: ")
+                    .append(projectRoot.toString().replace('\\', '/'))
+                    .append("\nTOP-LEVEL MODULES/DIRECTORIES:\n")
+                    .append(files.listTopLevelEntries(projectRoot))
+                    .append("\n\n");
+        }
+        initialTurnInput.append("USER TASK:\n").append(userPrompt.trim());
+        if (attachedContext.length() > 0) {
+            initialTurnInput.append("\n\nPRE-LOADED FILES (already read, you do NOT need to call read_file on these):\n")
+                    .append(attachedContext);
+        }
+
+        messages.add(contextManager.createMessage("user", initialTurnInput.toString()));
+        runAgentLoop(llm, modelName, callback);
+    }
+
+    /**
+     * Resumes/retries the current conversation state with another model (for example,
+     * after switching to an on-premises model following a gateway sovereignty error).
+     */
+    public synchronized void retryCurrentTurn(
+            LlmClient llm,
+            String modelName,
+            AgentCallback callback) {
+        if (messages.size() <= 1) {
+            callback.onError("Nothing to retry yet.");
+            return;
+        }
+        runAgentLoop(llm, modelName, callback);
+    }
+
+    private void runAgentLoop(LlmClient llm, String modelName, AgentCallback callback) {
+        for (int step = 0; step < MAX_STEPS; step++) {
+            if (callback.isCancelled()) {
+                callback.onStatus("Cancelled");
+                return;
+            }
+
+            try {
+                contextManager.compactIfNeeded(messages);
+                callback.onStatus("Thinking (step " + (step + 1) + ")...");
+
+                LlmClient.LlmResponse response = llm.complete(
+                        modelName, messages, toolDefinitions, callback::isCancelled);
+
+                if (response.hasToolCalls()) {
+                    messages.add(response.rawAssistantMessage());
+                    String preamble = stripThinkBlock(response.content());
+                    if (!preamble.isBlank()) {
+                        callback.onThought(preamble);
+                    }
+
+                    for (LlmClient.ToolCallRequest tc : response.toolCalls()) {
+                        if (callback.isCancelled()) {
+                            callback.onStatus("Cancelled");
+                            return;
+                        }
+                        JsonObject argsObj;
+                        try {
+                            JsonElement parsed = JsonParser.parseString(tc.argumentsJson());
+                            argsObj = parsed.isJsonObject() ? parsed.getAsJsonObject() : new JsonObject();
+                        } catch (Exception parseEx) {
+                            messages.add(contextManager.createToolMessage(
+                                    tc.id(), tc.name(),
+                                    "TOOL ERROR: Invalid JSON arguments for '" + tc.name() + "': " + parseEx.getMessage()));
+                            continue;
+                        }
+
+                        ToolOutcome outcome = executeTool(tc.name(), argsObj, callback);
+                        if (outcome.endTurn()) {
+                            callback.onStatus("Ready");
+                            return;
+                        }
+                        messages.add(contextManager.createToolMessage(tc.id(), tc.name(), outcome.resultText()));
+                    }
+                    continue;
+                }
+
+                String rawContent = response.content() == null ? "" : response.content();
+                String cleanedJson = cleanJson(rawContent);
+                JsonObject action = tryParseActionJson(cleanedJson);
+
+                if (action == null) {
+                    String finalText = stripThinkBlock(rawContent);
+                    messages.add(contextManager.createMessage("assistant", finalText));
+                    callback.onAssistantMessage(finalText);
+                    callback.onStatus("Ready");
+                    return;
+                }
+
+                messages.add(contextManager.createMessage("assistant", cleanedJson));
+                String thought = OpenAiClient.getString(action, "thought");
+                if (!thought.isBlank()) {
+                    callback.onThought(thought);
+                }
+
+                String type = OpenAiClient.getString(action, "action");
+                ToolOutcome outcome = executeTool(type, action, callback);
+                if (outcome.endTurn()) {
+                    callback.onStatus("Ready");
+                    return;
+                }
+                messages.add(contextManager.createMessage("user", outcome.resultText()));
+
+            } catch (CancellationException cancelled) {
+                callback.onStatus("Cancelled");
+                return;
+            } catch (Exception e) {
+                callback.onError(e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+                callback.onStatus("Error");
+                return;
+            }
+        }
+
+        summarizeOnStepLimit(llm, modelName, callback);
+    }
+
+    private record ToolOutcome(String resultText, boolean endTurn) {
+        static ToolOutcome cont(String text) {
+            return new ToolOutcome(text, false);
+        }
+
+        static ToolOutcome stop() {
+            return new ToolOutcome("", true);
+        }
+    }
+
+    private ToolOutcome executeTool(String toolName, JsonObject args, AgentCallback callback) {
+        try {
+            switch (toolName) {
+                case "search_files":
+                case "search_text": {
+                    String query = OpenAiClient.getString(args, "query");
+                    String relativeDir = OpenAiClient.getString(args, "path");
+                    if (relativeDir.isBlank()) {
+                        relativeDir = ".";
+                    }
+                    if (query.isBlank()) {
+                        return ToolOutcome.cont("TOOL ERROR: search_files requires a non-empty 'query'.");
+                    }
+                    Path dir = files.resolvePath(projectRoot, relativeDir);
+                    String title = "Search '" + query + "' in " + relativeDir;
+                    callback.onStatus(title + "...");
+                    String matches = files.searchProjectText(projectRoot, dir, query);
+                    callback.onToolEvent("search_files", title, summarizeLines(matches, 6), true);
+                    return ToolOutcome.cont("TOOL RESULT (search_files for '" + query + "' in '" + relativeDir + "'):\n" + matches);
+                }
+
+                case "list_files": {
+                    String relativeDir = OpenAiClient.getString(args, "path");
+                    if (relativeDir.isBlank()) {
+                        relativeDir = ".";
+                    }
+                    Path dir = files.resolvePath(projectRoot, relativeDir);
+                    String title = "List files in " + relativeDir;
+                    callback.onStatus(title + "...");
+                    String listing = files.listProjectFiles(projectRoot, dir);
+                    callback.onToolEvent("list_files", title, summarizeLines(listing, 6), true);
+                    return ToolOutcome.cont("TOOL RESULT (list_files in '" + relativeDir + "'):\n" + listing);
+                }
+
+                case "read_file": {
+                    String relativePath = OpenAiClient.getString(args, "path");
+                    if (relativePath.isBlank()) {
+                        return ToolOutcome.cont("TOOL ERROR: read_file requires a non-empty 'path'.");
+                    }
+                    Path file = files.resolveExistingPath(projectRoot, relativePath);
+                    String normalizedRel = projectRoot.relativize(file).toString().replace('\\', '/');
+                    int startLine = getInt(args, "start_line", 0);
+                    int endLine = getInt(args, "end_line", 0);
+                    String title = "Read " + normalizedRel
+                            + (startLine > 0 && endLine >= startLine ? " (lines " + startLine + "-" + endLine + ")" : "");
+                    callback.onStatus(title + "...");
+
+                    if (!Files.exists(file) || !Files.isRegularFile(file)) {
+                        callback.onToolEvent("read_file", title, "File not found", false);
+                        return ToolOutcome.cont("TOOL ERROR: File not found: " + relativePath + ". Use search_files to locate the exact path.");
+                    }
+
+                    String content = Files.readString(file, StandardCharsets.UTF_8);
+                    readFiles.add(file);
+                    String formatted = files.formatFileForContext(content, startLine, endLine);
+                    contextManager.evictOlderFileReads(messages, normalizedRel);
+                    callback.onToolEvent("read_file", title, content.split("\r?\n", -1).length + " lines", true);
+                    return ToolOutcome.cont("TOOL RESULT (read_file '" + normalizedRel + "'):\n" + formatted);
+                }
+
+                case "edit_file": {
+                    String relativePath = OpenAiClient.getString(args, "path");
+                    String reason = OpenAiClient.getString(args, "reason");
+                    if (reason.isBlank()) {
+                        reason = "Update " + relativePath;
+                    }
+                    if (relativePath.isBlank()) {
+                        return ToolOutcome.cont("TOOL ERROR: edit_file requires a non-empty 'path'.");
+                    }
+
+                    Path file = files.resolveExistingPath(projectRoot, relativePath);
+                    String normalizedRel = projectRoot.relativize(file).toString().replace('\\', '/');
+                    String title = "Edit " + normalizedRel;
+
+                    if (!Files.exists(file)) {
+                        callback.onToolEvent("edit_file", title, "File does not exist", false);
+                        return ToolOutcome.cont("TOOL ERROR: File does not exist: " + normalizedRel);
+                    }
+
+                    String currentContent = Files.readString(file, StandardCharsets.UTF_8);
+                    readFiles.add(file);
+                    String updatedContent = currentContent;
+
+                    JsonElement changesElem = args.get("changes");
+                    if (changesElem != null && changesElem.isJsonArray() && !changesElem.getAsJsonArray().isEmpty()) {
+                        for (JsonElement chElem : changesElem.getAsJsonArray()) {
+                            if (!chElem.isJsonObject()) {
+                                continue;
+                            }
+                            JsonObject change = chElem.getAsJsonObject();
+                            String oldText = OpenAiClient.getString(change, "old_text");
+                            String newText = OpenAiClient.getString(change, "new_text");
+                            if (oldText.isEmpty()) {
+                                callback.onToolEvent("edit_file", title, "Empty old_text in changes", false);
+                                return ToolOutcome.cont("TOOL ERROR: edit_file 'changes' entry has an empty 'old_text'.");
+                            }
+                            WorkspaceFileService.ReplaceResult res = files.replaceSnippet(updatedContent, oldText, newText);
+                            if (res.status() == WorkspaceFileService.ReplaceResult.Status.NOT_FOUND) {
+                                callback.onToolEvent("edit_file", title, "Snippet not found", false);
+                                return ToolOutcome.cont("TOOL ERROR: edit_file failed because 'old_text' did not match "
+                                        + normalizedRel + ":\n" + oldText + "\nCheck exact lines (without line number prefixes).");
+                            }
+                            if (res.status() == WorkspaceFileService.ReplaceResult.Status.AMBIGUOUS) {
+                                callback.onToolEvent("edit_file", title, "Snippet ambiguous (" + res.matchCount() + " matches)", false);
+                                return ToolOutcome.cont("TOOL ERROR: edit_file 'old_text' matched " + res.matchCount()
+                                        + " places in " + normalizedRel + ". Include more surrounding lines.");
+                            }
+                            updatedContent = res.updatedContent();
+                        }
+                    } else {
+                        String oldText = OpenAiClient.getString(args, "old_text");
+                        String newText = OpenAiClient.getString(args, "new_text");
+                        if (oldText.isEmpty()) {
+                            callback.onToolEvent("edit_file", title, "Missing old_text/changes", false);
+                            return ToolOutcome.cont("TOOL ERROR: edit_file requires either 'old_text'/'new_text' or a non-empty 'changes' array.");
+                        }
+                        WorkspaceFileService.ReplaceResult res = files.replaceSnippet(currentContent, oldText, newText);
+                        if (res.status() == WorkspaceFileService.ReplaceResult.Status.NOT_FOUND) {
+                            callback.onToolEvent("edit_file", title, "Snippet not found", false);
+                            return ToolOutcome.cont("TOOL ERROR: edit_file failed because 'old_text' was not found in "
+                                    + normalizedRel + ". Make sure it matches exact lines (without line number prefixes).");
+                        }
+                        if (res.status() == WorkspaceFileService.ReplaceResult.Status.AMBIGUOUS) {
+                            callback.onToolEvent("edit_file", title, "Snippet ambiguous (" + res.matchCount() + " matches)", false);
+                            return ToolOutcome.cont("TOOL ERROR: edit_file 'old_text' matched " + res.matchCount()
+                                    + " places in " + normalizedRel + ". Include more surrounding lines.");
+                        }
+                        updatedContent = res.updatedContent();
+                    }
+
+                    callback.onStatus("Waiting for approval: " + title);
+                    boolean approved = callback.requestFileApproval(normalizedRel, reason, currentContent, updatedContent);
+                    if (!approved) {
+                        callback.onToolEvent("edit_file", title, "Declined by user", false);
+                        return ToolOutcome.cont("TOOL RESULT: edit_file on " + normalizedRel + " was rejected by user.");
+                    }
+
+                    writeFile(file, updatedContent, callback);
+                    contextManager.evictOlderFileReads(messages, normalizedRel);
+                    callback.onToolEvent("edit_file", title, reason, true);
+                    return ToolOutcome.cont("TOOL RESULT: edit_file successful on " + normalizedRel + ".");
+                }
+
+                case "write_file": {
+                    String relativePath = OpenAiClient.getString(args, "path");
+                    String content = OpenAiClient.getString(args, "content");
+                    String reason = OpenAiClient.getString(args, "reason");
+                    if (reason.isBlank()) {
+                        reason = "Write " + relativePath;
+                    }
+                    if (relativePath.isBlank() || content.isEmpty()) {
+                        return ToolOutcome.cont("TOOL ERROR: write_file requires 'path' and 'content'.");
+                    }
+
+                    Path file = files.resolveExistingPath(projectRoot, relativePath);
+                    String normalizedRel = projectRoot.relativize(file).toString().replace('\\', '/');
+                    String title = "Write " + normalizedRel;
+
+                    boolean existed = Files.exists(file);
+                    if (existed && !readFiles.contains(file)) {
+                        callback.onToolEvent("write_file", title, "Refused to overwrite unread file", false);
+                        return ToolOutcome.cont("TOOL ERROR: Refusing to overwrite unread file " + normalizedRel
+                                + ". Call read_file or edit_file instead.");
+                    }
+
+                    String previousContent = existed ? Files.readString(file, StandardCharsets.UTF_8) : "";
+                    callback.onStatus("Waiting for approval: " + title);
+                    boolean approved = callback.requestFileApproval(normalizedRel, reason, previousContent, content);
+                    if (!approved) {
+                        callback.onToolEvent("write_file", title, "Declined by user", false);
+                        return ToolOutcome.cont("TOOL RESULT: write_file on " + normalizedRel + " was rejected by user.");
+                    }
+
+                    writeFile(file, content, callback);
+                    readFiles.add(file);
+                    contextManager.evictOlderFileReads(messages, normalizedRel);
+                    callback.onToolEvent("write_file", title, reason, true);
+                    return ToolOutcome.cont("TOOL RESULT: write_file successful on " + normalizedRel + ".");
+                }
+
+                case "run_command": {
+                    String command = OpenAiClient.getString(args, "command");
+                    String cwdRel = OpenAiClient.getString(args, "cwd");
+                    if (cwdRel.isBlank()) {
+                        cwdRel = ".";
+                    }
+                    int timeoutSec = getInt(args, "timeout_seconds", 120);
+                    String reason = OpenAiClient.getString(args, "reason");
+                    if (reason.isBlank()) {
+                        reason = "Run command: " + command;
+                    }
+                    if (command.isBlank()) {
+                        return ToolOutcome.cont("TOOL ERROR: run_command requires a non-empty 'command'.");
+                    }
+
+                    Path workDir = files.resolvePath(projectRoot, cwdRel);
+                    String title = "Run: " + command;
+                    callback.onStatus("Waiting for approval: " + title);
+                    boolean approved = callback.requestCommandApproval(command, cwdRel, reason);
+                    if (!approved) {
+                        callback.onToolEvent("run_command", title, "Declined by user", false);
+                        return ToolOutcome.cont("TOOL RESULT: run_command rejected by user.");
+                    }
+
+                    callback.onStatus("Running: " + command);
+                    CommandRunner.ExecutionOutcome exec = commandRunner.run(
+                            workDir, command, timeoutSec, callback::isCancelled);
+                    boolean ok = exec.exitCode() == 0 && !exec.timedOut();
+                    callback.onToolEvent("run_command", title,
+                            "Exit " + exec.exitCode() + (exec.timedOut() ? " (TIMED OUT)" : "") + "\n" + summarizeLines(exec.output(), 8),
+                            ok);
+                    return ToolOutcome.cont("TOOL RESULT (run_command '" + command + "'):\n"
+                            + "Exit code: " + exec.exitCode()
+                            + (exec.timedOut() ? " (TIMED OUT)" : "")
+                            + "\nOutput:\n" + exec.output());
+                }
+
+                case "finish": {
+                    String message = OpenAiClient.getString(args, "message");
+                    callback.onAssistantMessage(message.isBlank() ? "Task completed." : message);
+                    return ToolOutcome.stop();
+                }
+
+                default:
+                    return ToolOutcome.cont("TOOL ERROR: Unknown action '" + toolName
+                            + "'. Use search_files, list_files, read_file, edit_file, write_file, run_command, or finish.");
+            }
+        } catch (IllegalArgumentException | SecurityException | IOException recoverable) {
+            callback.onToolEvent(toolName, toolName, recoverable.getMessage(), false);
+            return ToolOutcome.cont("TOOL ERROR (" + toolName + "): " + recoverable.getMessage());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new CancellationException("Command interrupted.");
+        }
+    }
+
+    private void writeFile(Path file, String content, AgentCallback callback) throws IOException {
+        Path parent = file.getParent();
+        if (parent != null) {
+            Files.createDirectories(parent);
+        }
+        Files.writeString(file, content, StandardCharsets.UTF_8);
+        callback.onFileWritten(file);
+    }
+
+    private void autoAttachFile(String rawPath, StringBuilder attachedContext) {
+        if (rawPath == null || rawPath.isBlank()) {
+            return;
+        }
+        try {
+            Path file = files.resolveExistingPath(projectRoot, rawPath);
+            if (Files.exists(file) && Files.isRegularFile(file) && !readFiles.contains(file)) {
+                String rel = projectRoot.relativize(file).toString().replace('\\', '/');
+                String content = Files.readString(file, StandardCharsets.UTF_8);
+                readFiles.add(file);
+                attachedContext.append("\n--- ATTACHED FILE: ")
+                        .append(rel)
+                        .append(" ---\n")
+                        .append(files.formatFileForContext(content, 0, 0))
+                        .append("\n--- END OF ")
+                        .append(rel)
+                        .append(" ---\n");
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void summarizeOnStepLimit(LlmClient llm, String modelName, AgentCallback callback) {
+        try {
+            messages.add(contextManager.createMessage(
+                    "user",
+                    "Step limit reached for this turn. Summarize concisely what you completed so far and what remains."));
+            LlmClient.LlmResponse finalResp = llm.complete(modelName, messages, null, callback::isCancelled);
+            String raw = finalResp.content() == null ? "" : finalResp.content();
+            JsonObject action = tryParseActionJson(cleanJson(raw));
+            String summary = action != null ? OpenAiClient.getString(action, "message") : stripThinkBlock(raw);
+            if (!summary.isBlank()) {
+                callback.onAssistantMessage(summary);
+                callback.onStatus("Ready");
+                return;
+            }
+        } catch (Exception ignored) {
+        }
+        callback.onAssistantMessage("Step limit reached for this turn. Reply 'continue' to keep going.");
+        callback.onStatus("Ready");
+    }
+
+    private static int getInt(JsonObject obj, String key, int defaultVal) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) {
+            return defaultVal;
+        }
+        try {
+            return obj.get(key).getAsInt();
+        } catch (Exception ignored) {
+            return defaultVal;
+        }
+    }
+
+    private static String summarizeLines(String text, int maxLines) {
+        if (text == null || text.isBlank()) {
+            return "(empty)";
+        }
+        String[] lines = text.split("\r?\n");
+        if (lines.length <= maxLines) {
+            return text.trim();
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < maxLines; i++) {
+            sb.append(lines[i]).append("\n");
+        }
+        sb.append("... (").append(lines.length - maxLines).append(" more lines)");
+        return sb.toString().trim();
+    }
+
+    private static JsonObject tryParseActionJson(String candidate) {
+        if (candidate == null || !candidate.startsWith("{") || !candidate.endsWith("}")) {
+            return null;
+        }
+        try {
+            JsonElement parsed = JsonParser.parseString(candidate);
+            if (parsed.isJsonObject()) {
+                JsonObject obj = parsed.getAsJsonObject();
+                if (obj.has("action") && obj.get("action").isJsonPrimitive()) {
+                    return obj;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    static String stripThinkBlock(String response) {
+        if (response == null) {
+            return "";
+        }
+        String result = response.trim();
+        int thinkEnd = result.indexOf("</think>");
+        if (thinkEnd >= 0) {
+            result = result.substring(thinkEnd + 8).trim();
+        }
+        return result;
+    }
+
+    static String cleanJson(String response) {
+        String result = stripThinkBlock(response);
+        if (result.startsWith("```json")) {
+            result = result.substring(7);
+        } else if (result.startsWith("```")) {
+            result = result.substring(3);
+        }
+        if (result.endsWith("```")) {
+            result = result.substring(0, result.length() - 3);
+        }
+        result = result.trim();
+        int firstBrace = result.indexOf('{');
+        int lastBrace = result.lastIndexOf('}');
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+            result = result.substring(firstBrace, lastBrace + 1);
+        }
+        return result.trim();
+    }
+
+    private static JsonArray buildToolDefinitions() {
+        JsonArray tools = new JsonArray();
+
+        Map<String, JsonObject> searchProps = new LinkedHashMap<>();
+        searchProps.put("query", prop("string", "Plain text or regex pattern to search for"));
+        searchProps.put("path", prop("string", "Relative directory to search in (default '.')"));
+        tools.add(toolSpec("search_files", "Fast text or regex search across the project or a subdirectory.", searchProps, List.of("query")));
+
+        Map<String, JsonObject> listProps = new LinkedHashMap<>();
+        listProps.put("path", prop("string", "Relative directory path (default '.')"));
+        tools.add(toolSpec("list_files", "List source files in a directory.", listProps, List.of()));
+
+        Map<String, JsonObject> readProps = new LinkedHashMap<>();
+        readProps.put("path", prop("string", "Relative path to the file"));
+        readProps.put("start_line", prop("integer", "Optional 1-based start line"));
+        readProps.put("end_line", prop("integer", "Optional 1-based inclusive end line"));
+        tools.add(toolSpec("read_file", "Read a file's contents with line numbers.", readProps, List.of("path")));
+
+        JsonObject changeItem = new JsonObject();
+        changeItem.addProperty("type", "object");
+        JsonObject changeProps = new JsonObject();
+        changeProps.add("old_text", prop("string", "Exact existing text without line number prefixes"));
+        changeProps.add("new_text", prop("string", "Replacement text"));
+        changeItem.add("properties", changeProps);
+        JsonArray changeReq = new JsonArray();
+        changeReq.add("old_text");
+        changeReq.add("new_text");
+        changeItem.add("required", changeReq);
+
+        JsonObject changesArray = new JsonObject();
+        changesArray.addProperty("type", "array");
+        changesArray.addProperty("description", "Multiple ordered replacements in the same file");
+        changesArray.add("items", changeItem);
+
+        Map<String, JsonObject> editProps = new LinkedHashMap<>();
+        editProps.put("path", prop("string", "Relative path to the file"));
+        editProps.put("reason", prop("string", "Short explanation of why this edit is needed"));
+        editProps.put("old_text", prop("string", "Exact existing text for a single edit"));
+        editProps.put("new_text", prop("string", "Replacement text for a single edit"));
+        editProps.put("changes", changesArray);
+        tools.add(toolSpec("edit_file", "Modify an existing file by replacing exact code blocks. Requires user approval.", editProps, List.of("path")));
+
+        Map<String, JsonObject> writeProps = new LinkedHashMap<>();
+        writeProps.put("path", prop("string", "Relative path to the file"));
+        writeProps.put("content", prop("string", "Complete file content"));
+        writeProps.put("reason", prop("string", "Short explanation of why this write is needed"));
+        tools.add(toolSpec("write_file", "Create a new file or overwrite an entire small file. Requires user approval.", writeProps, List.of("path", "content")));
+
+        Map<String, JsonObject> runProps = new LinkedHashMap<>();
+        runProps.put("command", prop("string", "Shell command to execute"));
+        runProps.put("cwd", prop("string", "Optional relative working directory (default '.')"));
+        runProps.put("timeout_seconds", prop("integer", "Optional timeout in seconds (default 120)"));
+        runProps.put("reason", prop("string", "Short explanation of why this command is needed"));
+        tools.add(toolSpec("run_command", "Run a shell command inside the workspace (e.g., mvn test-compile, mvn test, git diff).", runProps, List.of("command")));
+
+        Map<String, JsonObject> finishProps = new LinkedHashMap<>();
+        finishProps.put("message", prop("string", "Clear summary of all changes and findings"));
+        tools.add(toolSpec("finish", "Complete the task and present a clear summary to the user.", finishProps, List.of("message")));
+
+        return tools;
+    }
+
+    private static JsonObject toolSpec(
+            String name,
+            String description,
+            Map<String, JsonObject> properties,
+            List<String> required) {
+        JsonObject root = new JsonObject();
+        root.addProperty("type", "function");
+        JsonObject fn = new JsonObject();
+        fn.addProperty("name", name);
+        fn.addProperty("description", description);
+        JsonObject params = new JsonObject();
+        params.addProperty("type", "object");
+        JsonObject propsObj = new JsonObject();
+        for (Map.Entry<String, JsonObject> entry : properties.entrySet()) {
+            propsObj.add(entry.getKey(), entry.getValue());
+        }
+        params.add("properties", propsObj);
+        if (!required.isEmpty()) {
+            JsonArray reqArr = new JsonArray();
+            for (String r : required) {
+                reqArr.add(r);
+            }
+            params.add("required", reqArr);
+        }
+        fn.add("parameters", params);
+        root.add("function", fn);
+        return root;
+    }
+
+    private static JsonObject prop(String type, String description) {
+        JsonObject p = new JsonObject();
+        p.addProperty("type", type);
+        p.addProperty("description", description);
+        return p;
+    }
+}
