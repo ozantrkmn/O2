@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40" fill="none" role="img" aria-label="O2">
+  <defs>
+    <linearGradient id="o2-bg-dark" x1="4" y1="38" x2="36" y2="2" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0D3B80"/>
+      <stop offset="50%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <radialGradient id="o2-glow-dark" cx="31" cy="9" r="19" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F0F9FF" stop-opacity="0.5"/>
+      <stop offset="60%" stop-color="#38BDF8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="o2-rim-dark" x1="6" y1="2" x2="34" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BAE6FD" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="o2-ring-dark" x1="10" y1="10" x2="23" y2="29" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E0F2FE"/>
+    </linearGradient>
+    <radialGradient id="o2-bubble-dark" cx="28.7" cy="10.7" r="3.4" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#BAE6FD"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </radialGradient>
+    <linearGradient id="o2-sub-dark" x1="26" y1="22" x2="33" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#BAE6FD"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded Oxygen squircle badge (2px IntelliJ margin) -->
+  <rect x="2" y="2" width="36" height="36" rx="9" fill="url(#o2-bg-dark)"/>
+  <rect x="2" y="2" width="36" height="36" rx="9" fill="url(#o2-glow-dark)"/>
+  <rect x="2.5" y="2.5" width="35" height="35" rx="8.5" stroke="url(#o2-rim-dark)" stroke-width="1"/>
+
+  <!-- Subtle molecular orbital sweep passing through the oxygen node -->
+  <ellipse cx="18.2" cy="18.8" rx="14.0" ry="6.8" transform="rotate(-32 18.2 18.8)" stroke="#E0F2FE" stroke-opacity="0.28" stroke-width="1.15"/>
+
+  <!-- Inner atmospheric glow inside O -->
+  <circle cx="16.2" cy="19.2" r="7.8" fill="#E0F2FE" fill-opacity="0.12"/>
+
+  <!-- Primary 'O' (Oxygen / Ozan) -->
+  <circle cx="16.2" cy="19.2" r="7.8" stroke="url(#o2-ring-dark)" stroke-width="3.6"/>
+
+  <!-- Delicate bubble highlight arc inside the O core -->
+  <path d="M 11.9 17.6 A 4.6 4.6 0 0 1 15.0 14.8" stroke="#FFFFFF" stroke-opacity="0.6" stroke-width="1.1" stroke-linecap="round"/>
+
+  <!-- Paired rising oxygen micro-bubbles -->
+  <circle cx="29.6" cy="11.6" r="2.55" fill="url(#o2-bubble-dark)"/>
+  <circle cx="33.2" cy="7.9" r="1.25" fill="#FFFFFF" fill-opacity="0.95"/>
+
+  <!-- Subscript '2' (O2) -->
+  <path d="M 26.2 25.1 C 26.2 23.2 27.8 22.3 29.6 22.3 C 31.4 22.3 32.7 23.3 32.7 24.9 C 32.7 26.2 31.7 27.2 29.7 28.6 L 26.2 31.2 L 32.9 31.2"
+        stroke="url(#o2-sub-dark)" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
