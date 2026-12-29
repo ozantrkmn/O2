@@ -8,6 +8,12 @@ public interface AgentCallback {
 
     void onThought(String thought);
 
+    default void onToolStarted(String toolName, String title) {
+    }
+
+    default void onToolOutput(String toolName, String chunk) {
+    }
+
     void onToolEvent(String toolName, String title, String detail, boolean success);
 
     void onAssistantMessage(String message);

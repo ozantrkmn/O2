@@ -333,6 +333,87 @@ class StandaloneEngineTest {
         }
     }
 
+    @Test
+    void executesInlineBracketedToolCallsAndStreamsCommandOutput(@TempDir Path tempDir) throws Exception {
+        Queue<LlmClient.LlmResponse> scripted = new ArrayDeque<>();
+        scripted.add(textResp(
+                "Running the second-pass scan for quoted interpolation.\n"
+                        + "[Tool Call: run_command({\"command\":\"echo scan-ok (pass 2) [done]\"})]"));
+        scripted.add(textResp("Scan finished successfully."));
+
+        LlmClient stub = new LlmClient() {
+            @Override
+            public List<String> listAvailableModels() {
+                return List.of("gpt-4o");
+            }
+
+            @Override
+            public LlmResponse complete(String model, List<JsonObject> messages, JsonArray tools, java.util.function.BooleanSupplier cancelled) {
+                return scripted.remove();
+            }
+        };
+
+        List<String> thoughts = new ArrayList<>();
+        List<String> started = new ArrayList<>();
+        StringBuilder streamedOutput = new StringBuilder();
+        List<String> approvedCommands = new ArrayList<>();
+        List<String> finalMessages = new ArrayList<>();
+
+        AgentCallback cb = new AgentCallback() {
+            @Override public void onStatus(String status) {}
+            @Override public void onThought(String thought) { thoughts.add(thought); }
+            @Override public void onToolStarted(String toolName, String title) { started.add(toolName + ":" + title); }
+            @Override public void onToolOutput(String toolName, String chunk) { streamedOutput.append(chunk); }
+            @Override public void onToolEvent(String toolName, String title, String detail, boolean success) {
+                assertTrue(success, "Command should succeed: " + detail);
+            }
+            @Override public void onAssistantMessage(String message) { finalMessages.add(message); }
+            @Override public void onError(String errorMessage) { fail("Unexpected error: " + errorMessage); }
+            @Override public boolean requestFileApproval(String rel, String reason, String before, String after) { return true; }
+            @Override public boolean requestCommandApproval(String cmd, String cwd, String reason) {
+                approvedCommands.add(cmd);
+                return true;
+            }
+            @Override public void onFileWritten(Path f) {}
+            @Override public boolean isCancelled() { return false; }
+        };
+
+        StandaloneCodingAgent agent = new StandaloneCodingAgent(tempDir);
+        agent.runTurn(stub, "gpt-4o", "run scan", List.of(), cb);
+
+        assertEquals(List.of("Running the second-pass scan for quoted interpolation."), thoughts);
+        assertEquals(List.of("echo scan-ok (pass 2) [done]"), approvedCommands);
+        assertEquals(1, started.size());
+        assertTrue(started.get(0).startsWith("run_command:"));
+        assertTrue(streamedOutput.toString().contains("scan-ok"), "Should stream command stdout live");
+        assertEquals(List.of("Scan finished successfully."), finalMessages);
+    }
+
+    @Test
+    void parsesMultipleBracketedToolCallsWithNestedChars() {
+        String text = """
+                Checking workspace and running PowerShell.
+                [Tool Call: list_files({"path":"."})]
+                [Tool Call: run_command({"command":"powershell -NoProfile -ExecutionPolicy Bypass -File temp\\\\scan_dao2.ps1"})]
+                """;
+        StandaloneCodingAgent.BracketedToolCalls parsed = StandaloneCodingAgent.parseBracketedToolCalls(text);
+        assertNotNull(parsed);
+        assertEquals("Checking workspace and running PowerShell.", parsed.preamble());
+        assertEquals(2, parsed.calls().size());
+        assertEquals("list_files", parsed.calls().get(0).name());
+        assertEquals(".", parsed.calls().get(0).args().get("path").getAsString());
+        assertEquals("run_command", parsed.calls().get(1).name());
+        assertEquals("powershell -NoProfile -ExecutionPolicy Bypass -File temp\\scan_dao2.ps1",
+                parsed.calls().get(1).args().get("command").getAsString());
+    }
+
+    private static LlmClient.LlmResponse textResp(String content) {
+        JsonObject msg = new JsonObject();
+        msg.addProperty("role", "assistant");
+        msg.addProperty("content", content);
+        return new LlmClient.LlmResponse(content, List.of(), msg);
+    }
+
     private static LlmClient.LlmResponse toolResp(String id, String name, String argsJson) {
         return toolRespWithContent("", id, name, argsJson);
     }

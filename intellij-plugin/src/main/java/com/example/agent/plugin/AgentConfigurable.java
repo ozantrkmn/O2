@@ -35,7 +35,9 @@ public final class AgentConfigurable implements SearchableConfigurable {
     private ComboBox<String> defaultModelCombo;
     private JBTextField extraModelsField;
     private JBIntSpinner timeoutSpinner;
+    private JBIntSpinner chatFontSizeSpinner;
     private JBCheckBox autoApproveEditsCheckBox;
+    private JBCheckBox autoApproveCommandsCheckBox;
     private JBLabel statusLabel;
 
     private String loadedApiKey = "";
@@ -62,7 +64,13 @@ public final class AgentConfigurable implements SearchableConfigurable {
         extraModelsField = new JBTextField();
         extraModelsField.getEmptyText().setText("Optional comma-separated extra models (e.g. model-a,model-b)");
         timeoutSpinner = new JBIntSpinner(AgentSettings.DEFAULT_TIMEOUT_SECONDS, 30, 3600, 30);
-        autoApproveEditsCheckBox = new JBCheckBox("Auto-approve file edits by default (commands still ask for approval)", false);
+        chatFontSizeSpinner = new JBIntSpinner(
+                AgentSettings.DEFAULT_CHAT_FONT_SIZE,
+                AgentSettings.MIN_CHAT_FONT_SIZE,
+                AgentSettings.MAX_CHAT_FONT_SIZE,
+                1);
+        autoApproveEditsCheckBox = new JBCheckBox("Auto-approve file edits by default", false);
+        autoApproveCommandsCheckBox = new JBCheckBox("Auto-approve shell commands (git, powershell, mvn, etc.) by default", false);
         statusLabel = new JBLabel(" ");
 
         JButton testButton = new JButton("Test Connection & Load Models");
@@ -78,7 +86,9 @@ public final class AgentConfigurable implements SearchableConfigurable {
                 .addLabeledComponent(new JBLabel("Default model:"), defaultModelCombo, 1, false)
                 .addLabeledComponent(new JBLabel("Extra models:"), extraModelsField, 1, false)
                 .addLabeledComponent(new JBLabel("Timeout (seconds):"), timeoutSpinner, 1, false)
+                .addLabeledComponent(new JBLabel("Chat font size (pt):"), chatFontSizeSpinner, 1, false)
                 .addComponent(autoApproveEditsCheckBox, 6)
+                .addComponent(autoApproveCommandsCheckBox, 4)
                 .addComponent(buttonRow, 6)
                 .addComponent(statusLabel, 8)
                 .addComponentFillVertically(new JPanel(), 0)
@@ -99,7 +109,9 @@ public final class AgentConfigurable implements SearchableConfigurable {
                 || !Objects.equals(s.defaultModel, getSelectedModel())
                 || !Objects.equals(s.extraModels, extraModelsField.getText().trim())
                 || s.timeoutSeconds != timeoutSpinner.getNumber()
-                || s.autoApproveEdits != autoApproveEditsCheckBox.isSelected();
+                || s.chatFontSize != chatFontSizeSpinner.getNumber()
+                || s.autoApproveEdits != autoApproveEditsCheckBox.isSelected()
+                || s.autoApproveCommands != autoApproveCommandsCheckBox.isSelected();
     }
 
     @Override
@@ -121,7 +133,9 @@ public final class AgentConfigurable implements SearchableConfigurable {
         s.defaultModel = model;
         s.extraModels = extraModelsField.getText().trim();
         s.timeoutSeconds = timeoutSpinner.getNumber();
+        s.chatFontSize = chatFontSizeSpinner.getNumber();
         s.autoApproveEdits = autoApproveEditsCheckBox.isSelected();
+        s.autoApproveCommands = autoApproveCommandsCheckBox.isSelected();
 
         settings.setApiKey(apiKey);
         loadedApiKey = apiKey;
@@ -139,7 +153,12 @@ public final class AgentConfigurable implements SearchableConfigurable {
         setSelectedModel(s.defaultModel != null ? s.defaultModel : AgentSettings.DEFAULT_MODEL);
         extraModelsField.setText(s.extraModels != null ? s.extraModels : "");
         timeoutSpinner.setNumber(s.timeoutSeconds > 0 ? s.timeoutSeconds : AgentSettings.DEFAULT_TIMEOUT_SECONDS);
+        int fontSize = s.chatFontSize >= AgentSettings.MIN_CHAT_FONT_SIZE && s.chatFontSize <= AgentSettings.MAX_CHAT_FONT_SIZE
+                ? s.chatFontSize
+                : AgentSettings.DEFAULT_CHAT_FONT_SIZE;
+        chatFontSizeSpinner.setNumber(fontSize);
         autoApproveEditsCheckBox.setSelected(s.autoApproveEdits);
+        autoApproveCommandsCheckBox.setSelected(s.autoApproveCommands);
         statusLabel.setText(" ");
     }
 

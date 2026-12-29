@@ -10,6 +10,7 @@ import java.util.Locale;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 public final class CommandRunner {
 
@@ -26,6 +27,15 @@ public final class CommandRunner {
             String commandLine,
             int requestedTimeoutSeconds,
             BooleanSupplier isCancelled) throws IOException, InterruptedException {
+        return run(workingDir, commandLine, requestedTimeoutSeconds, isCancelled, null);
+    }
+
+    public ExecutionOutcome run(
+            Path workingDir,
+            String commandLine,
+            int requestedTimeoutSeconds,
+            BooleanSupplier isCancelled,
+            Consumer<String> onOutputChunk) throws IOException, InterruptedException {
 
         if (commandLine == null || commandLine.isBlank()) {
             throw new IllegalArgumentException("Command cannot be empty.");
@@ -57,6 +67,12 @@ public final class CommandRunner {
                 while ((n = in.read(chunk)) != -1) {
                     if (buffer.size() < MAX_BUFFER_BYTES) {
                         buffer.write(chunk, 0, n);
+                    }
+                    if (onOutputChunk != null) {
+                        try {
+                            onOutputChunk.accept(new String(chunk, 0, n, StandardCharsets.UTF_8));
+                        } catch (Exception ignored) {
+                        }
                     }
                 }
             } catch (IOException ignored) {

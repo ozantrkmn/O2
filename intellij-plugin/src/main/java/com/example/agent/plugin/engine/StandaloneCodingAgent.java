@@ -268,13 +268,44 @@ public final class StandaloneCodingAgent {
                 }
 
                 String rawContent = response.content() == null ? "" : response.content();
+                String visibleContent = stripThinkBlock(rawContent);
+
+                // Fallback 1: inline bracketed tool calls such as [Tool Call: run_command({...})]
+                // (models sometimes mirror this format after flattened tool history)
+                BracketedToolCalls bracketed = parseBracketedToolCalls(visibleContent);
+                if (bracketed != null && !bracketed.calls().isEmpty()) {
+                    appendMessage(turnEpoch, contextManager.createMessage("assistant", visibleContent));
+                    if (!bracketed.preamble().isBlank()) {
+                        callback.onThought(bracketed.preamble());
+                    }
+
+                    StringBuilder combinedResults = new StringBuilder();
+                    for (ParsedToolCall tc : bracketed.calls()) {
+                        if (callback.isCancelled() || currentEpoch() != turnEpoch) {
+                            callback.onStatus("Cancelled");
+                            return;
+                        }
+                        ToolOutcome outcome = executeTool(turnEpoch, tc.name(), tc.args(), callback);
+                        if (outcome.endTurn()) {
+                            callback.onStatus("Ready");
+                            return;
+                        }
+                        if (combinedResults.length() > 0) {
+                            combinedResults.append("\n\n");
+                        }
+                        combinedResults.append(outcome.resultText());
+                    }
+                    appendMessage(turnEpoch, contextManager.createMessage("user", combinedResults.toString()));
+                    continue;
+                }
+
+                // Fallback 2: single JSON action object {"action": "...", ...}
                 String cleanedJson = cleanJson(rawContent);
                 JsonObject action = tryParseActionJson(cleanedJson);
 
                 if (action == null) {
-                    String finalText = stripThinkBlock(rawContent);
-                    appendMessage(turnEpoch, contextManager.createMessage("assistant", finalText));
-                    callback.onAssistantMessage(finalText);
+                    appendMessage(turnEpoch, contextManager.createMessage("assistant", visibleContent));
+                    callback.onAssistantMessage(visibleContent);
                     callback.onStatus("Ready");
                     return;
                 }
@@ -332,6 +363,7 @@ public final class StandaloneCodingAgent {
                     Path dir = files.resolvePath(projectRoot, relativeDir);
                     String title = "Search '" + query + "' in " + relativeDir;
                     callback.onStatus(title + "...");
+                    callback.onToolStarted("search_files", title);
                     String matches = files.searchProjectText(projectRoot, dir, query);
                     callback.onToolEvent("search_files", title, summarizeLines(matches, 6), true);
                     return ToolOutcome.cont("TOOL RESULT (search_files for '" + query + "' in '" + relativeDir + "'):\n" + matches);
@@ -345,6 +377,7 @@ public final class StandaloneCodingAgent {
                     Path dir = files.resolvePath(projectRoot, relativeDir);
                     String title = "List files in " + relativeDir;
                     callback.onStatus(title + "...");
+                    callback.onToolStarted("list_files", title);
                     String listing = files.listProjectFiles(projectRoot, dir);
                     callback.onToolEvent("list_files", title, summarizeLines(listing, 6), true);
                     return ToolOutcome.cont("TOOL RESULT (list_files in '" + relativeDir + "'):\n" + listing);
@@ -362,6 +395,7 @@ public final class StandaloneCodingAgent {
                     String title = "Read " + normalizedRel
                             + (startLine > 0 && endLine >= startLine ? " (lines " + startLine + "-" + endLine + ")" : "");
                     callback.onStatus(title + "...");
+                    callback.onToolStarted("read_file", title);
 
                     if (!Files.exists(file) || !Files.isRegularFile(file)) {
                         callback.onToolEvent("read_file", title, "File not found", false);
@@ -521,12 +555,14 @@ public final class StandaloneCodingAgent {
                     }
 
                     callback.onStatus("Running: " + command);
+                    callback.onToolStarted("run_command", title);
                     CommandRunner.ExecutionOutcome exec = commandRunner.run(
                             workDir, command, timeoutSec,
-                            () -> callback.isCancelled() || currentEpoch() != turnEpoch);
+                            () -> callback.isCancelled() || currentEpoch() != turnEpoch,
+                            chunk -> callback.onToolOutput("run_command", chunk));
                     boolean ok = exec.exitCode() == 0 && !exec.timedOut();
                     callback.onToolEvent("run_command", title,
-                            "Exit " + exec.exitCode() + (exec.timedOut() ? " (TIMED OUT)" : "") + "\n" + summarizeLines(exec.output(), 8),
+                            "Exit " + exec.exitCode() + (exec.timedOut() ? " (TIMED OUT)" : "") + "\n" + summarizeLines(exec.output(), 20),
                             ok);
                     return ToolOutcome.cont("TOOL RESULT (run_command '" + command + "'):\n"
                             + "Exit code: " + exec.exitCode()
@@ -691,6 +727,148 @@ public final class StandaloneCodingAgent {
         }
         sb.append("... (").append(lines.length - maxLines).append(" more lines)");
         return sb.toString().trim();
+    }
+
+    record ParsedToolCall(String name, JsonObject args) {
+    }
+
+    record BracketedToolCalls(String preamble, List<ParsedToolCall> calls) {
+    }
+
+    static BracketedToolCalls parseBracketedToolCalls(String text) {
+        if (text == null || text.isBlank()) {
+            return null;
+        }
+        List<ParsedToolCall> calls = new ArrayList<>();
+        StringBuilder preamble = new StringBuilder();
+        int len = text.length();
+        int cursor = 0;
+
+        while (cursor < len) {
+            int marker = indexOfIgnoreCase(text, "[Tool Call:", cursor);
+            if (marker < 0) {
+                preamble.append(text, cursor, len);
+                break;
+            }
+
+            int pos = marker + "[Tool Call:".length();
+            while (pos < len && Character.isWhitespace(text.charAt(pos))) {
+                pos++;
+            }
+            int nameStart = pos;
+            while (pos < len && (Character.isLetterOrDigit(text.charAt(pos)) || text.charAt(pos) == '_')) {
+                pos++;
+            }
+            String toolName = text.substring(nameStart, pos);
+            while (pos < len && Character.isWhitespace(text.charAt(pos))) {
+                pos++;
+            }
+
+            if (toolName.isEmpty() || pos >= len || text.charAt(pos) != '(') {
+                preamble.append(text, cursor, marker + 1);
+                cursor = marker + 1;
+                continue;
+            }
+            pos++; // skip '('
+            while (pos < len && Character.isWhitespace(text.charAt(pos))) {
+                pos++;
+            }
+
+            if (pos >= len || text.charAt(pos) != '{') {
+                preamble.append(text, cursor, marker + 1);
+                cursor = marker + 1;
+                continue;
+            }
+
+            int jsonEnd = findMatchingJsonObjectEnd(text, pos);
+            if (jsonEnd < 0) {
+                preamble.append(text, cursor, marker + 1);
+                cursor = marker + 1;
+                continue;
+            }
+
+            String jsonStr = text.substring(pos, jsonEnd + 1);
+            JsonObject argsObj;
+            try {
+                JsonElement parsed = JsonParser.parseString(jsonStr);
+                if (!parsed.isJsonObject()) {
+                    preamble.append(text, cursor, marker + 1);
+                    cursor = marker + 1;
+                    continue;
+                }
+                argsObj = parsed.getAsJsonObject();
+            } catch (Exception ignored) {
+                preamble.append(text, cursor, marker + 1);
+                cursor = marker + 1;
+                continue;
+            }
+
+            int afterJson = jsonEnd + 1;
+            while (afterJson < len && Character.isWhitespace(text.charAt(afterJson))) {
+                afterJson++;
+            }
+            if (afterJson >= len || text.charAt(afterJson) != ')') {
+                preamble.append(text, cursor, marker + 1);
+                cursor = marker + 1;
+                continue;
+            }
+            afterJson++; // skip ')'
+            while (afterJson < len && Character.isWhitespace(text.charAt(afterJson))) {
+                afterJson++;
+            }
+            if (afterJson < len && text.charAt(afterJson) == ']') {
+                afterJson++; // skip ']'
+            }
+
+            preamble.append(text, cursor, marker);
+            calls.add(new ParsedToolCall(toolName, argsObj));
+            cursor = afterJson;
+        }
+
+        if (calls.isEmpty()) {
+            return null;
+        }
+        return new BracketedToolCalls(preamble.toString().trim(), calls);
+    }
+
+    private static int indexOfIgnoreCase(String haystack, String needle, int fromIndex) {
+        int max = haystack.length() - needle.length();
+        for (int i = Math.max(0, fromIndex); i <= max; i++) {
+            if (haystack.regionMatches(true, i, needle, 0, needle.length())) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int findMatchingJsonObjectEnd(String text, int openBraceIdx) {
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+        for (int i = openBraceIdx; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    inString = false;
+                }
+            } else {
+                if (c == '"') {
+                    inString = true;
+                } else if (c == '{') {
+                    depth++;
+                } else if (c == '}') {
+                    depth--;
+                    if (depth == 0) {
+                        return i;
+                    }
+                }
+            }
+        }
+        return -1;
     }
 
     private static JsonObject tryParseActionJson(String candidate) {

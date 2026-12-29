@@ -21,6 +21,9 @@ public final class AgentSettings implements PersistentStateComponent<AgentSettin
     public static final String DEFAULT_BASE_URL = "https://api.openai.com/v1";
     public static final String DEFAULT_MODEL = "gpt-4o";
     public static final int DEFAULT_TIMEOUT_SECONDS = 1200;
+    public static final int DEFAULT_CHAT_FONT_SIZE = 14;
+    public static final int MIN_CHAT_FONT_SIZE = 11;
+    public static final int MAX_CHAT_FONT_SIZE = 22;
 
     private static final String CREDENTIAL_SERVICE_NAME =
             CredentialAttributesKt.generateServiceName("O2", "api-key");
@@ -32,6 +35,8 @@ public final class AgentSettings implements PersistentStateComponent<AgentSettin
         public String extraModels = "";
         public int timeoutSeconds = DEFAULT_TIMEOUT_SECONDS;
         public boolean autoApproveEdits = false;
+        public boolean autoApproveCommands = false;
+        public int chatFontSize = DEFAULT_CHAT_FONT_SIZE;
     }
 
     private State state = new State();
