@@ -59,8 +59,10 @@ public final class StandaloneCodingAgent {
     private final CommandRunner commandRunner;
     private final JsonArray toolDefinitions;
 
+    private final Object stateLock = new Object();
     private final List<JsonObject> messages = new ArrayList<>();
     private final Set<Path> readFiles = new HashSet<>();
+    private long stateEpoch = 0L;
 
     public StandaloneCodingAgent(Path projectRoot) {
         this(projectRoot, new WorkspaceFileService(), new ContextManager(), new CommandRunner());
@@ -79,67 +81,80 @@ public final class StandaloneCodingAgent {
         reset();
     }
 
-    public synchronized void reset() {
-        messages.clear();
-        readFiles.clear();
-        messages.add(contextManager.createMessage("system", SYSTEM_PROMPT));
-    }
-
-    public synchronized List<JsonObject> exportMessages() {
-        List<JsonObject> copy = new ArrayList<>(messages.size());
-        for (JsonObject msg : messages) {
-            copy.add(msg.deepCopy());
-        }
-        return copy;
-    }
-
-    public synchronized List<String> exportReadFiles() {
-        List<String> rels = new ArrayList<>(readFiles.size());
-        for (Path p : readFiles) {
-            try {
-                if (p.startsWith(projectRoot)) {
-                    rels.add(projectRoot.relativize(p).toString().replace('\\', '/'));
-                }
-            } catch (Exception ignored) {
-            }
-        }
-        return rels;
-    }
-
-    public synchronized void restoreState(List<JsonObject> savedMessages, List<String> savedReadFiles) {
-        messages.clear();
-        readFiles.clear();
-        if (savedMessages == null || savedMessages.isEmpty()) {
+    public void reset() {
+        synchronized (stateLock) {
+            stateEpoch++;
+            messages.clear();
+            readFiles.clear();
             messages.add(contextManager.createMessage("system", SYSTEM_PROMPT));
-        } else {
-            boolean hasSystem = "system".equals(OpenAiClient.getString(savedMessages.get(0), "role"));
-            if (!hasSystem) {
-                messages.add(contextManager.createMessage("system", SYSTEM_PROMPT));
-            }
-            for (JsonObject msg : savedMessages) {
-                messages.add(msg.deepCopy());
-            }
         }
+    }
+
+    public List<JsonObject> exportMessages() {
+        synchronized (stateLock) {
+            List<JsonObject> copy = new ArrayList<>(messages.size());
+            for (JsonObject msg : messages) {
+                copy.add(msg.deepCopy());
+            }
+            return copy;
+        }
+    }
+
+    public List<String> exportReadFiles() {
+        synchronized (stateLock) {
+            List<String> rels = new ArrayList<>(readFiles.size());
+            for (Path p : readFiles) {
+                try {
+                    if (p.startsWith(projectRoot)) {
+                        rels.add(projectRoot.relativize(p).toString().replace('\\', '/'));
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            return rels;
+        }
+    }
+
+    public void restoreState(List<JsonObject> savedMessages, List<String> savedReadFiles) {
+        List<Path> resolvedReadFiles = new ArrayList<>();
         if (savedReadFiles != null) {
             for (String rel : savedReadFiles) {
                 try {
                     Path p = files.resolvePath(projectRoot, rel);
                     if (Files.exists(p)) {
-                        readFiles.add(p);
+                        resolvedReadFiles.add(p);
                     }
                 } catch (Exception ignored) {
                 }
             }
         }
+        synchronized (stateLock) {
+            stateEpoch++;
+            messages.clear();
+            readFiles.clear();
+            if (savedMessages == null || savedMessages.isEmpty()) {
+                messages.add(contextManager.createMessage("system", SYSTEM_PROMPT));
+            } else {
+                boolean hasSystem = "system".equals(OpenAiClient.getString(savedMessages.get(0), "role"));
+                if (!hasSystem) {
+                    messages.add(contextManager.createMessage("system", SYSTEM_PROMPT));
+                }
+                for (JsonObject msg : savedMessages) {
+                    messages.add(msg.deepCopy());
+                }
+            }
+            readFiles.addAll(resolvedReadFiles);
+        }
     }
 
-    public synchronized void runTurn(
+    public void runTurn(
             LlmClient llm,
             String modelName,
             String userPrompt,
             List<Path> attachedFiles,
             AgentCallback callback) {
 
+        long turnEpoch = currentEpoch();
         StringBuilder attachedContext = new StringBuilder();
 
         if (attachedFiles != null) {
@@ -149,7 +164,7 @@ public final class StandaloneCodingAgent {
                         Path norm = p.toAbsolutePath().normalize();
                         if (norm.startsWith(projectRoot)) {
                             String rel = projectRoot.relativize(norm).toString().replace('\\', '/');
-                            autoAttachFile(rel, attachedContext);
+                            autoAttachFile(turnEpoch, rel, attachedContext);
                         }
                     } catch (Exception ignored) {
                     }
@@ -159,11 +174,11 @@ public final class StandaloneCodingAgent {
 
         Matcher matcher = AT_FILE_PATTERN.matcher(userPrompt);
         while (matcher.find()) {
-            autoAttachFile(matcher.group(1), attachedContext);
+            autoAttachFile(turnEpoch, matcher.group(1), attachedContext);
         }
 
         StringBuilder initialTurnInput = new StringBuilder();
-        if (messages.size() <= 1) {
+        if (getMessageCount() <= 1) {
             initialTurnInput.append("WORKSPACE ROOT: ")
                     .append(projectRoot.toString().replace('\\', '/'))
                     .append("\nTOP-LEVEL MODULES/DIRECTORIES:\n")
@@ -176,48 +191,58 @@ public final class StandaloneCodingAgent {
                     .append(attachedContext);
         }
 
-        messages.add(contextManager.createMessage("user", initialTurnInput.toString()));
-        runAgentLoop(llm, modelName, callback);
+        try {
+            appendMessage(turnEpoch, contextManager.createMessage("user", initialTurnInput.toString()));
+        } catch (CancellationException cancelled) {
+            callback.onStatus("Cancelled");
+            return;
+        }
+        runAgentLoop(turnEpoch, llm, modelName, callback);
     }
 
     /**
      * Resumes/retries the current conversation state with another model (for example,
      * after switching to an on-premises model following a gateway sovereignty error).
      */
-    public synchronized void retryCurrentTurn(
+    public void retryCurrentTurn(
             LlmClient llm,
             String modelName,
             AgentCallback callback) {
-        if (messages.size() <= 1) {
-            callback.onError("Nothing to retry yet.");
-            return;
+        long turnEpoch;
+        synchronized (stateLock) {
+            if (messages.size() <= 1) {
+                callback.onError("Nothing to retry yet.");
+                return;
+            }
+            turnEpoch = stateEpoch;
         }
-        runAgentLoop(llm, modelName, callback);
+        runAgentLoop(turnEpoch, llm, modelName, callback);
     }
 
-    private void runAgentLoop(LlmClient llm, String modelName, AgentCallback callback) {
+    private void runAgentLoop(long turnEpoch, LlmClient llm, String modelName, AgentCallback callback) {
         for (int step = 0; step < MAX_STEPS; step++) {
-            if (callback.isCancelled()) {
+            if (callback.isCancelled() || currentEpoch() != turnEpoch) {
                 callback.onStatus("Cancelled");
                 return;
             }
 
             try {
-                contextManager.compactIfNeeded(messages);
+                List<JsonObject> requestMessages = prepareMessagesForLlm(turnEpoch);
                 callback.onStatus("Thinking (step " + (step + 1) + ")...");
 
                 LlmClient.LlmResponse response = llm.complete(
-                        modelName, messages, toolDefinitions, callback::isCancelled);
+                        modelName, requestMessages, toolDefinitions,
+                        () -> callback.isCancelled() || currentEpoch() != turnEpoch);
 
                 if (response.hasToolCalls()) {
-                    messages.add(response.rawAssistantMessage());
+                    appendMessage(turnEpoch, response.rawAssistantMessage());
                     String preamble = stripThinkBlock(response.content());
                     if (!preamble.isBlank()) {
                         callback.onThought(preamble);
                     }
 
                     for (LlmClient.ToolCallRequest tc : response.toolCalls()) {
-                        if (callback.isCancelled()) {
+                        if (callback.isCancelled() || currentEpoch() != turnEpoch) {
                             callback.onStatus("Cancelled");
                             return;
                         }
@@ -226,18 +251,18 @@ public final class StandaloneCodingAgent {
                             JsonElement parsed = JsonParser.parseString(tc.argumentsJson());
                             argsObj = parsed.isJsonObject() ? parsed.getAsJsonObject() : new JsonObject();
                         } catch (Exception parseEx) {
-                            messages.add(contextManager.createToolMessage(
+                            appendMessage(turnEpoch, contextManager.createToolMessage(
                                     tc.id(), tc.name(),
                                     "TOOL ERROR: Invalid JSON arguments for '" + tc.name() + "': " + parseEx.getMessage()));
                             continue;
                         }
 
-                        ToolOutcome outcome = executeTool(tc.name(), argsObj, callback);
+                        ToolOutcome outcome = executeTool(turnEpoch, tc.name(), argsObj, callback);
                         if (outcome.endTurn()) {
                             callback.onStatus("Ready");
                             return;
                         }
-                        messages.add(contextManager.createToolMessage(tc.id(), tc.name(), outcome.resultText()));
+                        appendMessage(turnEpoch, contextManager.createToolMessage(tc.id(), tc.name(), outcome.resultText()));
                     }
                     continue;
                 }
@@ -248,25 +273,25 @@ public final class StandaloneCodingAgent {
 
                 if (action == null) {
                     String finalText = stripThinkBlock(rawContent);
-                    messages.add(contextManager.createMessage("assistant", finalText));
+                    appendMessage(turnEpoch, contextManager.createMessage("assistant", finalText));
                     callback.onAssistantMessage(finalText);
                     callback.onStatus("Ready");
                     return;
                 }
 
-                messages.add(contextManager.createMessage("assistant", cleanedJson));
+                appendMessage(turnEpoch, contextManager.createMessage("assistant", cleanedJson));
                 String thought = OpenAiClient.getString(action, "thought");
                 if (!thought.isBlank()) {
                     callback.onThought(thought);
                 }
 
                 String type = OpenAiClient.getString(action, "action");
-                ToolOutcome outcome = executeTool(type, action, callback);
+                ToolOutcome outcome = executeTool(turnEpoch, type, action, callback);
                 if (outcome.endTurn()) {
                     callback.onStatus("Ready");
                     return;
                 }
-                messages.add(contextManager.createMessage("user", outcome.resultText()));
+                appendMessage(turnEpoch, contextManager.createMessage("user", outcome.resultText()));
 
             } catch (CancellationException cancelled) {
                 callback.onStatus("Cancelled");
@@ -278,7 +303,7 @@ public final class StandaloneCodingAgent {
             }
         }
 
-        summarizeOnStepLimit(llm, modelName, callback);
+        summarizeOnStepLimit(turnEpoch, llm, modelName, callback);
     }
 
     private record ToolOutcome(String resultText, boolean endTurn) {
@@ -291,7 +316,7 @@ public final class StandaloneCodingAgent {
         }
     }
 
-    private ToolOutcome executeTool(String toolName, JsonObject args, AgentCallback callback) {
+    private ToolOutcome executeTool(long turnEpoch, String toolName, JsonObject args, AgentCallback callback) {
         try {
             switch (toolName) {
                 case "search_files":
@@ -344,9 +369,9 @@ public final class StandaloneCodingAgent {
                     }
 
                     String content = Files.readString(file, StandardCharsets.UTF_8);
-                    readFiles.add(file);
+                    markFileRead(turnEpoch, file);
                     String formatted = files.formatFileForContext(content, startLine, endLine);
-                    contextManager.evictOlderFileReads(messages, normalizedRel);
+                    evictOlderFileReads(turnEpoch, normalizedRel);
                     callback.onToolEvent("read_file", title, content.split("\r?\n", -1).length + " lines", true);
                     return ToolOutcome.cont("TOOL RESULT (read_file '" + normalizedRel + "'):\n" + formatted);
                 }
@@ -371,7 +396,7 @@ public final class StandaloneCodingAgent {
                     }
 
                     String currentContent = Files.readString(file, StandardCharsets.UTF_8);
-                    readFiles.add(file);
+                    markFileRead(turnEpoch, file);
                     String updatedContent = currentContent;
 
                     JsonElement changesElem = args.get("changes");
@@ -429,7 +454,7 @@ public final class StandaloneCodingAgent {
                     }
 
                     writeFile(file, updatedContent, callback);
-                    contextManager.evictOlderFileReads(messages, normalizedRel);
+                    evictOlderFileReads(turnEpoch, normalizedRel);
                     callback.onToolEvent("edit_file", title, reason, true);
                     return ToolOutcome.cont("TOOL RESULT: edit_file successful on " + normalizedRel + ".");
                 }
@@ -450,7 +475,7 @@ public final class StandaloneCodingAgent {
                     String title = "Write " + normalizedRel;
 
                     boolean existed = Files.exists(file);
-                    if (existed && !readFiles.contains(file)) {
+                    if (existed && !isFileRead(file)) {
                         callback.onToolEvent("write_file", title, "Refused to overwrite unread file", false);
                         return ToolOutcome.cont("TOOL ERROR: Refusing to overwrite unread file " + normalizedRel
                                 + ". Call read_file or edit_file instead.");
@@ -465,8 +490,8 @@ public final class StandaloneCodingAgent {
                     }
 
                     writeFile(file, content, callback);
-                    readFiles.add(file);
-                    contextManager.evictOlderFileReads(messages, normalizedRel);
+                    markFileRead(turnEpoch, file);
+                    evictOlderFileReads(turnEpoch, normalizedRel);
                     callback.onToolEvent("write_file", title, reason, true);
                     return ToolOutcome.cont("TOOL RESULT: write_file successful on " + normalizedRel + ".");
                 }
@@ -497,7 +522,8 @@ public final class StandaloneCodingAgent {
 
                     callback.onStatus("Running: " + command);
                     CommandRunner.ExecutionOutcome exec = commandRunner.run(
-                            workDir, command, timeoutSec, callback::isCancelled);
+                            workDir, command, timeoutSec,
+                            () -> callback.isCancelled() || currentEpoch() != turnEpoch);
                     boolean ok = exec.exitCode() == 0 && !exec.timedOut();
                     callback.onToolEvent("run_command", title,
                             "Exit " + exec.exitCode() + (exec.timedOut() ? " (TIMED OUT)" : "") + "\n" + summarizeLines(exec.output(), 8),
@@ -536,16 +562,16 @@ public final class StandaloneCodingAgent {
         callback.onFileWritten(file);
     }
 
-    private void autoAttachFile(String rawPath, StringBuilder attachedContext) {
+    private void autoAttachFile(long turnEpoch, String rawPath, StringBuilder attachedContext) {
         if (rawPath == null || rawPath.isBlank()) {
             return;
         }
         try {
             Path file = files.resolveExistingPath(projectRoot, rawPath);
-            if (Files.exists(file) && Files.isRegularFile(file) && !readFiles.contains(file)) {
+            if (Files.exists(file) && Files.isRegularFile(file) && !isFileRead(file)) {
                 String rel = projectRoot.relativize(file).toString().replace('\\', '/');
                 String content = Files.readString(file, StandardCharsets.UTF_8);
-                readFiles.add(file);
+                markFileRead(turnEpoch, file);
                 attachedContext.append("\n--- ATTACHED FILE: ")
                         .append(rel)
                         .append(" ---\n")
@@ -558,12 +584,15 @@ public final class StandaloneCodingAgent {
         }
     }
 
-    private void summarizeOnStepLimit(LlmClient llm, String modelName, AgentCallback callback) {
+    private void summarizeOnStepLimit(long turnEpoch, LlmClient llm, String modelName, AgentCallback callback) {
         try {
-            messages.add(contextManager.createMessage(
+            appendMessage(turnEpoch, contextManager.createMessage(
                     "user",
                     "Step limit reached for this turn. Summarize concisely what you completed so far and what remains."));
-            LlmClient.LlmResponse finalResp = llm.complete(modelName, messages, null, callback::isCancelled);
+            List<JsonObject> requestMessages = prepareMessagesForLlm(turnEpoch);
+            LlmClient.LlmResponse finalResp = llm.complete(
+                    modelName, requestMessages, null,
+                    () -> callback.isCancelled() || currentEpoch() != turnEpoch);
             String raw = finalResp.content() == null ? "" : finalResp.content();
             JsonObject action = tryParseActionJson(cleanJson(raw));
             String summary = action != null ? OpenAiClient.getString(action, "message") : stripThinkBlock(raw);
@@ -576,6 +605,65 @@ public final class StandaloneCodingAgent {
         }
         callback.onAssistantMessage("Step limit reached for this turn. Reply 'continue' to keep going.");
         callback.onStatus("Ready");
+    }
+
+    private long currentEpoch() {
+        synchronized (stateLock) {
+            return stateEpoch;
+        }
+    }
+
+    private int getMessageCount() {
+        synchronized (stateLock) {
+            return messages.size();
+        }
+    }
+
+    private void appendMessage(long turnEpoch, JsonObject message) {
+        synchronized (stateLock) {
+            if (stateEpoch != turnEpoch) {
+                throw new CancellationException("Session changed.");
+            }
+            messages.add(message);
+        }
+    }
+
+    private List<JsonObject> prepareMessagesForLlm(long turnEpoch) {
+        synchronized (stateLock) {
+            if (stateEpoch != turnEpoch) {
+                throw new CancellationException("Session changed.");
+            }
+            contextManager.compactIfNeeded(messages);
+            List<JsonObject> snapshot = new ArrayList<>(messages.size());
+            for (JsonObject msg : messages) {
+                snapshot.add(msg.deepCopy());
+            }
+            return snapshot;
+        }
+    }
+
+    private void evictOlderFileReads(long turnEpoch, String normalizedRel) {
+        synchronized (stateLock) {
+            if (stateEpoch != turnEpoch) {
+                throw new CancellationException("Session changed.");
+            }
+            contextManager.evictOlderFileReads(messages, normalizedRel);
+        }
+    }
+
+    private void markFileRead(long turnEpoch, Path file) {
+        synchronized (stateLock) {
+            if (stateEpoch != turnEpoch) {
+                throw new CancellationException("Session changed.");
+            }
+            readFiles.add(file);
+        }
+    }
+
+    private boolean isFileRead(Path file) {
+        synchronized (stateLock) {
+            return readFiles.contains(file);
+        }
     }
 
     private static int getInt(JsonObject obj, String key, int defaultVal) {

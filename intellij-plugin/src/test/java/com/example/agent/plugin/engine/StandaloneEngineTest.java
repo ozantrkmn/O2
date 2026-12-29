@@ -16,6 +16,12 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -201,10 +207,140 @@ class StandaloneEngineTest {
         assertEquals("xm.dal/src/main/java/ActionBoardingCard.java", exactPrefix.get(0));
     }
 
+    @Test
+    void exportStateDoesNotDeadlockWhileWaitingForCommandApproval(@TempDir Path tempDir) throws Exception {
+        Queue<LlmClient.LlmResponse> scripted = new ArrayDeque<>();
+        scripted.add(toolRespWithContent(
+                "I will run a shell command to check the directory.",
+                "c1", "run_command", "{\"command\":\"echo hello-o2\",\"cwd\":\".\",\"reason\":\"test\"}"));
+        scripted.add(toolResp("c2", "finish", "{\"message\":\"Command completed\"}"));
+
+        LlmClient stub = new LlmClient() {
+            @Override
+            public List<String> listAvailableModels() {
+                return List.of("gpt-4o");
+            }
+
+            @Override
+            public LlmResponse complete(String model, List<JsonObject> messages, JsonArray tools, java.util.function.BooleanSupplier cancelled) {
+                return scripted.remove();
+            }
+        };
+
+        StandaloneCodingAgent agent = new StandaloneCodingAgent(tempDir);
+        CountDownLatch waitingForApproval = new CountDownLatch(1);
+        CompletableFuture<Boolean> approvalFuture = new CompletableFuture<>();
+        List<String> finalMessages = new ArrayList<>();
+
+        AgentCallback cb = new AgentCallback() {
+            @Override public void onStatus(String status) {}
+            @Override public void onThought(String thought) {}
+            @Override public void onToolEvent(String toolName, String title, String detail, boolean success) {}
+            @Override public void onAssistantMessage(String message) { finalMessages.add(message); }
+            @Override public void onError(String errorMessage) { fail("Unexpected error: " + errorMessage); }
+            @Override public boolean requestFileApproval(String rel, String reason, String before, String after) { return true; }
+            @Override public boolean requestCommandApproval(String cmd, String cwd, String reason) {
+                waitingForApproval.countDown();
+                try {
+                    return Boolean.TRUE.equals(approvalFuture.get(5, TimeUnit.SECONDS));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+            @Override public void onFileWritten(Path f) {}
+            @Override public boolean isCancelled() { return false; }
+        };
+
+        ExecutorService exec = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> turnFuture = exec.submit(() ->
+                    agent.runTurn(stub, "gpt-4o", "can you run echo hello-o2", List.of(), cb));
+
+            assertTrue(waitingForApproval.await(5, TimeUnit.SECONDS), "Agent should reach command approval");
+
+            // Simulate EDT calling exportMessages()/exportReadFiles() while runTurn is parked in requestCommandApproval
+            Future<List<JsonObject>> exportFuture = exec.submit(() -> {
+                agent.exportReadFiles();
+                return agent.exportMessages();
+            });
+            List<JsonObject> exported = exportFuture.get(2, TimeUnit.SECONDS);
+            assertFalse(exported.isEmpty());
+
+            approvalFuture.complete(true);
+            turnFuture.get(10, TimeUnit.SECONDS);
+            assertEquals(List.of("Command completed"), finalMessages);
+        } finally {
+            approvalFuture.complete(false);
+            exec.shutdownNow();
+        }
+    }
+
+    @Test
+    void resetDoesNotDeadlockWhileWaitingForCommandApproval(@TempDir Path tempDir) throws Exception {
+        LlmClient stub = new LlmClient() {
+            @Override
+            public List<String> listAvailableModels() {
+                return List.of("gpt-4o");
+            }
+
+            @Override
+            public LlmResponse complete(String model, List<JsonObject> messages, JsonArray tools, java.util.function.BooleanSupplier cancelled) {
+                return toolResp("c1", "run_command", "{\"command\":\"echo hi\",\"cwd\":\".\"}");
+            }
+        };
+
+        StandaloneCodingAgent agent = new StandaloneCodingAgent(tempDir);
+        CountDownLatch waitingForApproval = new CountDownLatch(1);
+        CompletableFuture<Boolean> approvalFuture = new CompletableFuture<>();
+
+        AgentCallback cb = new AgentCallback() {
+            @Override public void onStatus(String status) {}
+            @Override public void onThought(String thought) {}
+            @Override public void onToolEvent(String toolName, String title, String detail, boolean success) {}
+            @Override public void onAssistantMessage(String message) {}
+            @Override public void onError(String errorMessage) {}
+            @Override public boolean requestFileApproval(String rel, String reason, String before, String after) { return false; }
+            @Override public boolean requestCommandApproval(String cmd, String cwd, String reason) {
+                waitingForApproval.countDown();
+                try {
+                    return Boolean.TRUE.equals(approvalFuture.get(5, TimeUnit.SECONDS));
+                } catch (Exception e) {
+                    return false;
+                }
+            }
+            @Override public void onFileWritten(Path f) {}
+            @Override public boolean isCancelled() { return false; }
+        };
+
+        ExecutorService exec = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> turnFuture = exec.submit(() ->
+                    agent.runTurn(stub, "gpt-4o", "run command", List.of(), cb));
+
+            assertTrue(waitingForApproval.await(5, TimeUnit.SECONDS));
+
+            // reset() must not block on the running turn
+            exec.submit(agent::reset).get(2, TimeUnit.SECONDS);
+
+            approvalFuture.complete(false);
+            turnFuture.get(5, TimeUnit.SECONDS);
+
+            // Reset state should remain clean (only system message)
+            assertEquals(1, agent.exportMessages().size());
+        } finally {
+            approvalFuture.complete(false);
+            exec.shutdownNow();
+        }
+    }
+
     private static LlmClient.LlmResponse toolResp(String id, String name, String argsJson) {
+        return toolRespWithContent("", id, name, argsJson);
+    }
+
+    private static LlmClient.LlmResponse toolRespWithContent(String content, String id, String name, String argsJson) {
         JsonObject msg = new JsonObject();
         msg.addProperty("role", "assistant");
-        msg.addProperty("content", "");
+        msg.addProperty("content", content);
         JsonArray calls = new JsonArray();
         JsonObject c = new JsonObject();
         c.addProperty("id", id);
@@ -215,6 +351,6 @@ class StandaloneEngineTest {
         c.add("function", fn);
         calls.add(c);
         msg.add("tool_calls", calls);
-        return new LlmClient.LlmResponse("", List.of(new LlmClient.ToolCallRequest(id, name, argsJson)), msg);
+        return new LlmClient.LlmResponse(content, List.of(new LlmClient.ToolCallRequest(id, name, argsJson)), msg);
     }
 }

@@ -78,6 +78,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Exclusive standalone sidebar panel for O2.
@@ -145,6 +146,8 @@ public final class AgentPanel extends JPanel implements Disposable {
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
+    private final AtomicBoolean autoApproveEdits = new AtomicBoolean(false);
+    private final AtomicLong activeTurnId = new AtomicLong(0L);
 
     private volatile OpenAiClient cachedClient;
     private volatile String cachedClientKey = "";
@@ -321,7 +324,10 @@ public final class AgentPanel extends JPanel implements Disposable {
         attachActiveBtn.setToolTipText("Attach the currently open editor file to this prompt");
         attachActiveBtn.addActionListener(e -> onAttachActiveFile());
 
-        autoApproveCheckBox = new JBCheckBox("Auto-approve edits", AgentSettings.getInstance().getState().autoApproveEdits);
+        boolean initialAutoApprove = AgentSettings.getInstance().getState().autoApproveEdits;
+        autoApproveEdits.set(initialAutoApprove);
+        autoApproveCheckBox = new JBCheckBox("Auto-approve edits", initialAutoApprove);
+        autoApproveCheckBox.addActionListener(e -> autoApproveEdits.set(autoApproveCheckBox.isSelected()));
         leftControls.add(attachActiveBtn);
         leftControls.add(autoApproveCheckBox);
 
@@ -607,9 +613,12 @@ public final class AgentPanel extends JPanel implements Disposable {
     }
 
     private void loadSessionIntoUi(ChatHistoryStore.ChatSession session) {
-        if (running.get()) {
+        activeTurnId.incrementAndGet();
+        if (running.getAndSet(false)) {
             onStop();
+            updateRunningUi(false);
         }
+        hideApprovalBanner();
         hideMentionPopup();
         currentSession = session;
         agent.restoreState(session.llmMessages, session.readFiles);
@@ -828,9 +837,12 @@ public final class AgentPanel extends JPanel implements Disposable {
     }
 
     private void onNewChat() {
-        if (running.get()) {
+        activeTurnId.incrementAndGet();
+        if (running.getAndSet(false)) {
             onStop();
+            updateRunningUi(false);
         }
+        hideApprovalBanner();
         hideMentionPopup();
         startFreshSession();
     }
@@ -920,19 +932,22 @@ public final class AgentPanel extends JPanel implements Disposable {
         OpenAiClient client = getOrCreateClient(settings, apiKey);
         String effectiveModel = selectedModel;
 
+        long turnId = activeTurnId.incrementAndGet();
         running.set(true);
         cancelled.set(false);
         updateRunningUi(true);
 
         ApplicationManager.getApplication().executeOnPooledThread(() -> {
             try {
-                agent.runTurn(client, effectiveModel, prompt, turnAttachments, new UiAgentCallback());
+                agent.runTurn(client, effectiveModel, prompt, turnAttachments, new UiAgentCallback(turnId));
             } finally {
-                running.set(false);
-                persistCurrentSessionAsync();
                 SwingUtilities.invokeLater(() -> {
-                    hideApprovalBanner();
-                    updateRunningUi(false);
+                    if (activeTurnId.get() == turnId) {
+                        running.set(false);
+                        hideApprovalBanner();
+                        updateRunningUi(false);
+                        persistCurrentSessionAsync();
+                    }
                 });
             }
         });
@@ -1152,19 +1167,22 @@ public final class AgentPanel extends JPanel implements Disposable {
         OpenAiClient client = getOrCreateClient(settings, apiKey);
         addThoughtNote("Switched model to " + onPremModel + " (on-premises) and retrying...");
 
+        long turnId = activeTurnId.incrementAndGet();
         running.set(true);
         cancelled.set(false);
         updateRunningUi(true);
 
         ApplicationManager.getApplication().executeOnPooledThread(() -> {
             try {
-                agent.retryCurrentTurn(client, onPremModel, new UiAgentCallback());
+                agent.retryCurrentTurn(client, onPremModel, new UiAgentCallback(turnId));
             } finally {
-                running.set(false);
-                persistCurrentSessionAsync();
                 SwingUtilities.invokeLater(() -> {
-                    hideApprovalBanner();
-                    updateRunningUi(false);
+                    if (activeTurnId.get() == turnId) {
+                        running.set(false);
+                        hideApprovalBanner();
+                        updateRunningUi(false);
+                        persistCurrentSessionAsync();
+                    }
                 });
             }
         });
@@ -1343,9 +1361,18 @@ public final class AgentPanel extends JPanel implements Disposable {
     }
 
     private void hideApprovalBanner() {
-        approvalBanner.setVisible(false);
-        approvalBanner.revalidate();
-        approvalBanner.repaint();
+        Runnable hide = () -> {
+            approvalBanner.setVisible(false);
+            approvalBanner.revalidate();
+            approvalBanner.repaint();
+            revalidate();
+            repaint();
+        };
+        if (SwingUtilities.isEventDispatchThread()) {
+            hide.run();
+        } else {
+            SwingUtilities.invokeLater(hide);
+        }
     }
 
     private static JButton iconButton(javax.swing.Icon icon, String tooltip) {
@@ -1358,93 +1385,152 @@ public final class AgentPanel extends JPanel implements Disposable {
 
     @Override
     public void dispose() {
+        activeTurnId.incrementAndGet();
         cancelled.set(true);
         resolveApproval(false);
     }
 
     private final class UiAgentCallback implements AgentCallback {
 
+        private final long turnId;
+
+        private UiAgentCallback(long turnId) {
+            this.turnId = turnId;
+        }
+
+        private boolean isStale() {
+            return activeTurnId.get() != turnId;
+        }
+
         @Override
         public void onStatus(String status) {
-            SwingUtilities.invokeLater(() -> statusLabel.setText(status));
+            SwingUtilities.invokeLater(() -> {
+                if (!isStale()) {
+                    statusLabel.setText(status);
+                }
+            });
         }
 
         @Override
         public void onThought(String thought) {
             SwingUtilities.invokeLater(() -> {
-                addThoughtNote(thought);
-                recordAndPersist(ChatHistoryStore.ItemKind.THOUGHT, "", thought, true);
+                if (!isStale()) {
+                    addThoughtNote(thought);
+                    recordAndPersist(ChatHistoryStore.ItemKind.THOUGHT, "", thought, true);
+                }
             });
         }
 
         @Override
         public void onToolEvent(String toolName, String title, String detail, boolean success) {
             SwingUtilities.invokeLater(() -> {
-                addToolCard(title, detail, success);
-                recordAndPersist(ChatHistoryStore.ItemKind.TOOL, title, detail, success);
+                if (!isStale()) {
+                    addToolCard(title, detail, success);
+                    recordAndPersist(ChatHistoryStore.ItemKind.TOOL, title, detail, success);
+                }
             });
         }
 
         @Override
         public void onAssistantMessage(String message) {
             SwingUtilities.invokeLater(() -> {
-                addMessageCard("O2", message, ASSISTANT_BG, ACCENT_BLUE, true);
-                recordAndPersist(ChatHistoryStore.ItemKind.ASSISTANT, "O2", message, true);
+                if (!isStale()) {
+                    addMessageCard("O2", message, ASSISTANT_BG, ACCENT_BLUE, true);
+                    recordAndPersist(ChatHistoryStore.ItemKind.ASSISTANT, "O2", message, true);
+                }
             });
         }
 
         @Override
         public void onError(String errorMessage) {
             SwingUtilities.invokeLater(() -> {
-                addErrorCard(errorMessage);
-                recordAndPersist(ChatHistoryStore.ItemKind.ERROR, "Error", errorMessage, false);
+                if (!isStale()) {
+                    addErrorCard(errorMessage);
+                    recordAndPersist(ChatHistoryStore.ItemKind.ERROR, "Error", errorMessage, false);
+                }
             });
         }
 
         @Override
         public boolean requestFileApproval(String relativePath, String reason, String beforeContent, String afterContent) {
-            if (autoApproveCheckBox.isSelected()) {
+            if (isCancelled()) {
+                return false;
+            }
+            if (autoApproveEdits.get()) {
                 return true;
             }
             CompletableFuture<Boolean> future = new CompletableFuture<>();
             pendingApproval = future;
             currentDiffAction = () -> SwingUtilities.invokeLater(() -> showNativeDiff(relativePath, beforeContent, afterContent));
+            if (isCancelled()) {
+                resolveApproval(false);
+                return false;
+            }
 
             SwingUtilities.invokeLater(() -> {
+                if (isCancelled() || pendingApproval != future) {
+                    return;
+                }
                 approvalTitleLabel.setText("Allow edit to " + relativePath + "?");
                 approvalDetailLabel.setText("Reason: " + reason);
                 viewDiffButton.setVisible(true);
                 approvalBanner.setVisible(true);
                 approvalBanner.revalidate();
                 approvalBanner.repaint();
+                revalidate();
+                repaint();
             });
 
             try {
                 return Boolean.TRUE.equals(future.get());
             } catch (Exception e) {
                 return false;
+            } finally {
+                if (pendingApproval == future) {
+                    pendingApproval = null;
+                    currentDiffAction = null;
+                    hideApprovalBanner();
+                }
             }
         }
 
         @Override
         public boolean requestCommandApproval(String command, String cwd, String reason) {
+            if (isCancelled()) {
+                return false;
+            }
             CompletableFuture<Boolean> future = new CompletableFuture<>();
             pendingApproval = future;
             currentDiffAction = null;
+            if (isCancelled()) {
+                resolveApproval(false);
+                return false;
+            }
 
             SwingUtilities.invokeLater(() -> {
+                if (isCancelled() || pendingApproval != future) {
+                    return;
+                }
                 approvalTitleLabel.setText("Run command in '" + cwd + "'?");
                 approvalDetailLabel.setText(command + "  (" + reason + ")");
                 viewDiffButton.setVisible(false);
                 approvalBanner.setVisible(true);
                 approvalBanner.revalidate();
                 approvalBanner.repaint();
+                revalidate();
+                repaint();
             });
 
             try {
                 return Boolean.TRUE.equals(future.get());
             } catch (Exception e) {
                 return false;
+            } finally {
+                if (pendingApproval == future) {
+                    pendingApproval = null;
+                    currentDiffAction = null;
+                    hideApprovalBanner();
+                }
             }
         }
 
@@ -1460,7 +1546,7 @@ public final class AgentPanel extends JPanel implements Disposable {
 
         @Override
         public boolean isCancelled() {
-            return cancelled.get();
+            return cancelled.get() || isStale();
         }
 
         private void showNativeDiff(String relativePath, String beforeContent, String afterContent) {
