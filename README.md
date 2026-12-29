@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/o2-banner.svg" alt="O2 — Standalone IntelliJ IDEA Coding Agent Plugin" width="100%" />
+</p>
+
 # O2 — Standalone IntelliJ IDEA Coding Agent Plugin
 
 **O2** is a standalone agentic coding assistant plugin for **IntelliJ IDEA 2026.2+ / 2026.3.2+** powered by any OpenAI-compatible LLM endpoint, with its own dedicated **O2** sidebar tool window and icon — completely independent of JetBrains AI Chat / Agents.
