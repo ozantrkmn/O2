@@ -61,11 +61,11 @@ jobs:
               <name>O2</name>
               <vendor>O2</vendor>
               <description><![CDATA[
-                O2 — Standalone agentic coding assistant for IntelliJ IDEA 2026.2+ powered by OpenAI-compatible models.
+                O2 — Standalone agentic coding assistant for IntelliJ IDEA 2026.2+ supporting both OpenAI-compatible API keys and embedded Web Browser SSO login (Open WebUI / OIDC).
                 <ul>
                   <li>Dedicated <b>O2</b> sidebar Tool Window with its own exclusive icon.</li>
-                  <li>Autonomous multi-step coding tools: project search, file read/edit/write with fuzzy matching, and workspace command execution.</li>
-                  <li>Inline approval controls with native IntelliJ side-by-side <b>View Diff</b>, live model switching, active editor attachment, and secure <code>PasswordSafe</code> API key storage.</li>
+                  <li>Flexible authentication: connect via any OpenAI-compatible API key or sign into any Open WebUI / SSO portal with IntelliJ's embedded browser.</li>
+                  <li>Autonomous multi-step coding tools: project search, file read/edit/write with fuzzy matching, workspace command execution, native IntelliJ side-by-side <b>View Diff</b>, and secure <code>PasswordSafe</code> storage.</li>
                 </ul>
               ]]></description>
             </plugin>

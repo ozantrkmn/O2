@@ -4,13 +4,16 @@
 
 # O2 — Standalone IntelliJ IDEA Coding Agent Plugin
 
-**O2** is a standalone agentic coding assistant plugin for **IntelliJ IDEA 2026.2+ / 2026.3.2+** powered by any OpenAI-compatible LLM endpoint, with its own dedicated **O2** sidebar tool window and icon — completely independent of JetBrains AI Chat / Agents.
+**O2** is a standalone agentic coding assistant plugin for **IntelliJ IDEA 2026.2+ / 2026.3.2+** supporting **both OpenAI-compatible API keys and embedded Web Browser SSO login** (Open WebUI / OIDC), with its own dedicated **O2** sidebar tool window and icon — completely independent of JetBrains AI Chat / Agents.
 
 ---
 
 ## Features
 
 - **Exclusive Sidebar Tool Window (`O2`):** Dedicated right-sidebar tool window with custom light/dark icons.
+- **Dual Authentication Modes (Switch Anytime):**
+  - **API Key (OpenAI-compatible):** Connect to any OpenAI-compatible endpoint URL with an API key.
+  - **Web Browser Login (Open WebUI / SSO):** Paste your Open WebUI portal or SSO login URL, sign in via IntelliJ's embedded Chromium browser (**JCEF**) — supporting OIDC/Keycloak/OAuth/MFA without ever storing your password.
 - **Autonomous Multi-Step Coding Tools:**
   - `search_files` — Fast text/regex search across the workspace.
   - `list_files` — Directory listing.
@@ -21,9 +24,9 @@
   - `finish` — Summarizes completed changes.
 - **Native IntelliJ Diff & Inline Approval:** Review proposed file changes with IntelliJ's side-by-side **View Diff** before clicking **Approve** or **Reject** (plus an optional **Auto-approve edits** toggle).
 - **Live Editor Context & VFS Sync:** Attach the active editor file via **@ Active File** (or type `@FileName.java` in prompts). Approved edits automatically refresh IntelliJ's VFS and open editors.
-- **Live Model Discovery:** Auto-discovers available models from `GET <baseUrl>/models` and supports switching models mid-session.
+- **Live Model Discovery:** Auto-discovers available models from `GET <baseUrl>/models` (API Key mode) or `GET <portalUrl>/api/models` (Web Browser mode) and supports switching models mid-session.
 - **Chat History & Context Protection:** Persists chat sessions per project with automatic tool-history flattening and context-budget management.
-- **Secure Credential Storage:** Stores your API key in IntelliJ `PasswordSafe` under **Settings → Tools → O2**.
+- **Secure Credential & Session Storage:** Stores your API key or captured browser session in IntelliJ `PasswordSafe` under **Settings → Tools → O2**.
 
 ---
 
@@ -61,7 +64,7 @@ O2/
 
 - **JDK 25** (or the JetBrains Runtime bundled with IntelliJ IDEA 2026.2+ / 2026.3.2+, located under `<IntelliJ Install Dir>/jbr`)
 - **IntelliJ IDEA 2026.2+** (build `262+`, tested with `2026.3.2`)
-- An **OpenAI-compatible LLM endpoint** URL and API key
+- Either an **OpenAI-compatible LLM endpoint** URL + API key, **or** access to an **Open WebUI / SSO** portal
 
 ---
 
@@ -83,7 +86,7 @@ export JAVA_HOME="/path/to/jdk-25-or-intellij-jbr"
 ./gradlew clean test buildPlugin
 ```
 
-- **Output ZIP:** `intellij-plugin/build/distributions/o2-plugin-1.0.0.zip`
+- **Output ZIP:** `intellij-plugin/build/distributions/o2-plugin-1.1.0.zip`
 
 ### Optional: Using a Local IntelliJ Installation for Faster Builds
 
@@ -118,7 +121,9 @@ IntelliJ IDEA can install **O2** and automatically notify you whenever a new rel
 5. Switch to the **Marketplace** tab, search for **O2**, and click **Install**.
 6. Restart IntelliJ IDEA if prompted.
 7. Click the **O2** icon on the right sidebar (or **Tools → O2 → Open O2**).
-8. Click the **Settings (⚙️)** button inside the O2 panel (or open **Settings → Tools → O2**), enter your **Base URL** and **API Key**, click **Test Connection & Load Models**, select a default model, and click **Apply**.
+8. Choose your authentication mode:
+   - **API Key:** Click **Settings (⚙️)** (or **Settings → Tools → O2**), select **API Key (OpenAI-compatible)**, enter your **Base URL** and **API Key**, click **Test Connection & Load Models**, select a default model, and click **Apply**.
+   - **Web Browser Login:** Click **Sign In with Browser** (from the welcome card, top toolbar user icon, or **Settings → Tools → O2**), paste your Open WebUI portal or SSO login URL, click **Open**, and sign in — models are loaded automatically.
 
 From now on, whenever a new release is published to GitHub, IntelliJ IDEA will offer one-click updates in **Settings → Plugins**.
 

@@ -4,6 +4,7 @@
     <vendor>O2</vendor>
 
     <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.jcef</depends>
 
     <extensions defaultExtensionNs="com.intellij">
         <applicationService
@@ -40,7 +41,7 @@
             <action id="com.o2.agent.plugin.ConfigureAction"
                     class="com.o2.agent.plugin.OpenSettingsAction"
                     text="Settings..."
-                    description="Configure O2 API key, endpoint, and model"/>
+                    description="Configure O2 authentication (API key or Web Browser login), endpoint, and model"/>
         </group>
     </actions>
 </idea-plugin>

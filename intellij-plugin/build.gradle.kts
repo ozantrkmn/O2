@@ -30,6 +30,7 @@ dependencies {
         } else {
             intellijIdea(providers.gradleProperty("platformVersion").get())
         }
+        bundledPlugin("com.intellij.modules.jcef")
     }
 
     testImplementation("org.junit.jupiter:junit-jupiter:5.11.4")
@@ -60,11 +61,11 @@ intellijPlatform {
         version = providers.gradleProperty("pluginVersion")
 
         description = """
-            O2 — Standalone agentic coding assistant for IntelliJ IDEA 2026.3+ powered by OpenAI-compatible models.
+            O2 — Standalone agentic coding assistant for IntelliJ IDEA 2026.2+ supporting both OpenAI-compatible API keys and embedded Web Browser SSO login (Open WebUI / OIDC).
             <ul>
                 <li>Dedicated <b>O2</b> sidebar Tool Window with its own exclusive icon (independent of JetBrains AI Chat / Agents).</li>
-                <li>Autonomous multi-step coding tools: project search, file read/edit/write with fuzzy matching, and workspace command execution.</li>
-                <li>Inline approval controls with native IntelliJ side-by-side <b>View Diff</b>, live model switching, active editor attachment, and secure <code>PasswordSafe</code> API key storage.</li>
+                <li>Flexible authentication: connect via any OpenAI-compatible API key or sign into any Open WebUI / SSO portal with IntelliJ's embedded Chromium browser.</li>
+                <li>Autonomous multi-step coding tools: project search, file read/edit/write with fuzzy matching, workspace command execution, native IntelliJ side-by-side <b>View Diff</b> approval, and secure <code>PasswordSafe</code> storage.</li>
             </ul>
         """.trimIndent()
 

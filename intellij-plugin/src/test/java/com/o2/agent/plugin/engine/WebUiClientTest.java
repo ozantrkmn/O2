@@ -1,0 +1,280 @@
+package com.o2.agent.plugin.engine;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class WebUiClientTest {
+
+    @Test
+    void verifyBrowserCaptureDiscoversModelsCompletesChatAndPersistsSession() throws Exception {
+        HttpServer server = createMockPortalServer(new AtomicBoolean(false), new AtomicBoolean(false));
+        server.start();
+
+        try {
+            String portalUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            WebUiAuthClient authClient = new WebUiAuthClient();
+
+            List<WebUiAuthClient.SavedCookie> capturedCookies = List.of(
+                    new WebUiAuthClient.SavedCookie("token", "browser-jwt-1", "127.0.0.1", "/", false, true),
+                    new WebUiAuthClient.SavedCookie("owui-session", "sess-abc", "127.0.0.1", "/", false, true),
+                    new WebUiAuthClient.SavedCookie("other", "ignored", "other.example.com", "/", true, true)
+            );
+
+            WebUiAuthClient.AuthSession session = authClient.verifyBrowserCapture(portalUrl, "", capturedCookies);
+            assertEquals("Alice Smith", session.userName());
+            assertEquals("alice@example.com", session.userEmail());
+            assertEquals("Alice Smith (alice@example.com)", session.displayIdentity());
+            assertEquals("browser-jwt-1", session.bearerToken());
+            assertFalse(session.buildCookieHeader().contains("ignored"));
+
+            // Round-trip via SavedSession JSON (as stored in PasswordSafe)
+            WebUiAuthClient.SavedSession saved = WebUiAuthClient.SavedSession.fromJson(session.toSavedSession().toJson());
+            assertNotNull(saved);
+            WebUiAuthClient.AuthSession restored = WebUiAuthClient.restoreSession(saved);
+            assertNotNull(restored);
+
+            WebUiLlmClient client = new WebUiLlmClient(restored, "", 30);
+            List<String> models = client.listAvailableModels();
+            assertEquals(List.of("claude-sonnet", "qwen3-coder"), models);
+
+            ContextManager cm = new ContextManager();
+            LlmClient.LlmResponse resp = client.complete(
+                    "qwen3-coder",
+                    List.of(cm.createMessage("user", "Hello")),
+                    null,
+                    () -> false);
+            assertEquals("Hello from Open WebUI!", resp.content());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void resolveLoginStartUrlDetectsSingleOidcProviderFromConfig() throws Exception {
+        HttpServer server = createMockPortalServer(new AtomicBoolean(false), new AtomicBoolean(false));
+        server.start();
+        try {
+            String portalUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            WebUiAuthClient authClient = new WebUiAuthClient();
+
+            assertEquals(portalUrl + "/oauth/oidc/login", authClient.resolveLoginStartUrl(portalUrl));
+            String pastedIdpUrl = "https://sso.example.com/auth/realms/corp/protocol/openid-connect/auth"
+                    + "?response_type=code&client_id=openwebui"
+                    + "&redirect_uri=" + URLEncoder.encode(portalUrl + "/oauth/oidc/callback", StandardCharsets.UTF_8);
+            assertEquals(portalUrl + "/oauth/oidc/login", authClient.resolveLoginStartUrl(pastedIdpUrl));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void expiredBrowserSessionThrowsAuthenticationExceptionOn401() throws Exception {
+        HttpServer server = createMockPortalServer(new AtomicBoolean(true), new AtomicBoolean(false));
+        server.start();
+
+        try {
+            String portalUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            WebUiAuthClient authClient = new WebUiAuthClient();
+            WebUiAuthClient.AuthSession session = authClient.verifyBrowserCapture(
+                    portalUrl,
+                    "browser-jwt-1",
+                    List.of(new WebUiAuthClient.SavedCookie("token", "browser-jwt-1", "127.0.0.1", "/", false, true)));
+
+            WebUiLlmClient client = new WebUiLlmClient(session, "qwen3-coder", 30);
+            ContextManager cm = new ContextManager();
+
+            WebUiAuthClient.AuthenticationException ex = assertThrows(
+                    WebUiAuthClient.AuthenticationException.class,
+                    () -> client.complete("qwen3-coder", List.of(cm.createMessage("user", "Ping")), null, () -> false));
+            assertTrue(ex.getMessage().contains("401"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void webUiClientFlattensToolHistoryOn403WhileKeepingNativeTools() throws Exception {
+        HttpServer server = createMockPortalServer(new AtomicBoolean(false), new AtomicBoolean(true));
+        server.start();
+
+        try {
+            String portalUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            WebUiAuthClient authClient = new WebUiAuthClient();
+            WebUiAuthClient.AuthSession session = authClient.verifyBrowserCapture(
+                    portalUrl,
+                    "browser-jwt-1",
+                    List.of(new WebUiAuthClient.SavedCookie("token", "browser-jwt-1", "127.0.0.1", "/", false, true)));
+            WebUiLlmClient client = new WebUiLlmClient(session, "qwen3-coder", 30);
+
+            JsonArray tools = new JsonArray();
+            JsonObject tool = new JsonObject();
+            tool.addProperty("type", "function");
+            JsonObject fn = new JsonObject();
+            fn.addProperty("name", "list_files");
+            tool.add("function", fn);
+            tools.add(tool);
+
+            JsonObject assistant = new JsonObject();
+            assistant.addProperty("role", "assistant");
+            assistant.addProperty("content", "");
+            JsonArray tcArr = new JsonArray();
+            JsonObject tc = new JsonObject();
+            tc.addProperty("id", "c1");
+            tc.addProperty("type", "function");
+            JsonObject tcFn = new JsonObject();
+            tcFn.addProperty("name", "list_files");
+            tcFn.addProperty("arguments", "{\"path\":\".\"}");
+            tc.add("function", tcFn);
+            tcArr.add(tc);
+            assistant.add("tool_calls", tcArr);
+
+            JsonObject toolResult = new JsonObject();
+            toolResult.addProperty("role", "tool");
+            toolResult.addProperty("tool_call_id", "c1");
+            toolResult.addProperty("name", "list_files");
+            toolResult.addProperty("content", "TOOL RESULT (list_files):\npom.xml");
+
+            ContextManager cm = new ContextManager();
+            LlmClient.LlmResponse resp = client.complete(
+                    "qwen3-coder",
+                    List.of(cm.createMessage("system", "sys"), cm.createMessage("user", "list"), assistant, toolResult),
+                    tools,
+                    () -> false);
+            assertEquals("Hello from Open WebUI!", resp.content());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void extractsPortalOriginFromRootApiOidcAndCopiedIdpUrls() {
+        assertEquals("https://ai.example.com",
+                WebUiAuthClient.extractPortalUrl("https://ai.example.com/"));
+        assertEquals("https://ai.example.com",
+                WebUiAuthClient.extractPortalUrl("https://ai.example.com/api/v1"));
+        assertEquals("https://ai.example.com",
+                WebUiAuthClient.extractPortalUrl("https://ai.example.com/oauth/oidc/login"));
+        assertEquals("https://ai.example.com",
+                WebUiAuthClient.extractPortalUrl(
+                        "https://sso.example.com/auth/realms/demo/protocol/openid-connect/auth?response_type=code"
+                                + "&client_id=openwebui&redirect_uri=https%3A%2F%2Fai.example.com%2Foauth%2Foidc%2Fcallback"));
+    }
+
+    @Test
+    void detectsAuthenticatedPortalUrlVsAuthAndOAuthRoutes() {
+        String portal = "https://ai.example.com";
+        assertFalse(WebUiAuthClient.isAuthenticatedPortalUrl(
+                "https://ai.example.com/auth/realms/demo/protocol/openid-connect/auth?client_id=openwebui", portal));
+        assertFalse(WebUiAuthClient.isAuthenticatedPortalUrl(
+                "https://ai.example.com/oauth/oidc/login", portal));
+        assertFalse(WebUiAuthClient.isAuthenticatedPortalUrl(
+                "https://ai.example.com/oauth/oidc/callback?code=123", portal));
+        assertFalse(WebUiAuthClient.isAuthenticatedPortalUrl(
+                "https://ai.example.com/auth", portal));
+        assertFalse(WebUiAuthClient.isAuthenticatedPortalUrl(
+                "https://idp.external.example.com/oauth2/authorize", portal));
+
+        assertTrue(WebUiAuthClient.isAuthenticatedPortalUrl("https://ai.example.com/", portal));
+        assertTrue(WebUiAuthClient.isAuthenticatedPortalUrl("https://ai.example.com/c/abc123", portal));
+    }
+
+    @Test
+    void parseSseResponseReassemblesContentAndToolCalls() {
+        String sse = """
+                data: {"choices":[{"delta":{"content":"Working "}}]}
+
+                data: {"choices":[{"delta":{"content":"on it.","tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{\\"path\\":"}}]}}]}
+
+                data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"README.md\\"}"}}]}}]}
+
+                data: [DONE]
+                """;
+        LlmClient.LlmResponse parsed = WebUiLlmClient.parseResponse(sse);
+        assertEquals("Working on it.", parsed.content());
+        assertEquals(1, parsed.toolCalls().size());
+        assertEquals("read_file", parsed.toolCalls().get(0).name());
+        assertEquals("{\"path\":\"README.md\"}", parsed.toolCalls().get(0).argumentsJson());
+    }
+
+    private HttpServer createMockPortalServer(
+            AtomicBoolean expireChatCall,
+            AtomicBoolean rejectToolRole) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+
+        server.createContext("/api/config", exchange -> sendJson(exchange, 200,
+                "{\"status\":true,\"oauth\":{\"providers\":{\"oidc\":\"Corporate SSO\"}},\"features\":{\"enable_login_form\":false}}"));
+
+        server.createContext("/api/v1/auths/", exchange -> {
+            if (!isAuthorized(exchange)) {
+                sendJson(exchange, 401, "{\"detail\":\"Not authenticated\"}");
+                return;
+            }
+            sendJson(exchange, 200,
+                    "{\"id\":\"u1\",\"name\":\"Alice Smith\",\"email\":\"alice@example.com\",\"role\":\"user\",\"token\":\"browser-jwt-1\"}");
+        });
+
+        server.createContext("/api/models", exchange -> {
+            if (!isAuthorized(exchange)) {
+                sendJson(exchange, 401, "{\"detail\":\"Not authenticated\"}");
+                return;
+            }
+            sendJson(exchange, 200,
+                    "{\"data\":[{\"id\":\"qwen3-coder\"},{\"id\":\"claude-sonnet\"}]}");
+        });
+
+        server.createContext("/api/chat/completions", exchange -> {
+            if (expireChatCall.get()) {
+                sendJson(exchange, 401, "{\"detail\":\"Session expired\"}");
+                return;
+            }
+            if (!isAuthorized(exchange)) {
+                sendJson(exchange, 401, "{\"detail\":\"Not authenticated\"}");
+                return;
+            }
+            String reqBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            JsonObject req = JsonParser.parseString(reqBody).getAsJsonObject();
+            if (rejectToolRole.get()) {
+                for (var el : req.getAsJsonArray("messages")) {
+                    JsonObject m = el.getAsJsonObject();
+                    if ("tool".equals(OpenAiClient.getString(m, "role")) || m.has("tool_calls")) {
+                        sendJson(exchange, 403, "{\"detail\":\"Tool role rejected\"}");
+                        return;
+                    }
+                }
+            }
+            sendJson(exchange, 200,
+                    "{\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"Hello from Open WebUI!\"}}]}");
+        });
+
+        return server;
+    }
+
+    private static boolean isAuthorized(HttpExchange exchange) {
+        String auth = exchange.getRequestHeaders().getFirst("Authorization");
+        String cookie = String.join("; ", exchange.getRequestHeaders().getOrDefault("Cookie", List.of()));
+        return "Bearer browser-jwt-1".equals(auth) && cookie.contains("token=browser-jwt-1");
+    }
+
+    private static void sendJson(HttpExchange exchange, int status, String body) throws IOException {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().add("Content-Type", "application/json");
+        exchange.sendResponseHeaders(status, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+}

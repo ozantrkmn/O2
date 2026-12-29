@@ -75,4 +75,24 @@ class MarkdownHtmlRendererTest {
         assertTrue(html.contains("<div class=\"quote\">Important note with <code class=\"inline\">&nbsp;mvn clean install&nbsp;</code></div>"));
         assertTrue(html.contains("<ol><li>Step one</li><li>Step two</li></ol>"));
     }
+
+    @Test
+    void linkifiesFilesClassesFunctionsAndMarkdownLinksWhileLeavingCommandsPlain() {
+        String md = """
+                Check `AgentPanel.java:142`, `AgentSettings`, `AgentPanel.onSendPrompt()`, and `resolveActiveClient()`.
+                Also see src/main/java/Demo.java:18 and [README](README.md#L10) or [Docs](https://example.com).
+                Keep `git` and `--no-daemon` plain.
+                """;
+
+        String html = MarkdownHtmlRenderer.renderMarkdown(md, sampleTheme());
+        assertTrue(html.contains("href=\"o2nav:AgentPanel.java%3A142\""));
+        assertTrue(html.contains("href=\"o2nav:AgentSettings\""));
+        assertTrue(html.contains("href=\"o2nav:AgentPanel.onSendPrompt%28%29\""));
+        assertTrue(html.contains("href=\"o2nav:resolveActiveClient%28%29\""));
+        assertTrue(html.contains("href=\"o2nav:src%2Fmain%2Fjava%2FDemo.java%3A18\""));
+        assertTrue(html.contains("href=\"o2nav:README.md%23L10\""));
+        assertTrue(html.contains("href=\"https://example.com\""));
+        assertFalse(html.contains("href=\"o2nav:git\""));
+        assertFalse(html.contains("href=\"o2nav:--no-daemon\""));
+    }
 }

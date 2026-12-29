@@ -13,9 +13,12 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -25,7 +28,53 @@ public final class StandaloneCodingAgent {
     private static final Pattern AT_FILE_PATTERN =
             Pattern.compile("@(?:file:)?([A-Za-z0-9_./\\\\-]+\\.[A-Za-z0-9]+)");
 
-    private static final String SYSTEM_PROMPT = """
+    private static final List<String> THINKING_PHRASES = List.of(
+            "Brewing fresh bytecode",
+            "Untangling the spaghetti",
+            "Consulting the rubber duck",
+            "Bribing the garbage collector",
+            "Asking the compiler nicely",
+            "Chasing a rogue semicolon",
+            "Polishing the curly braces",
+            "Summoning caffeine-powered logic",
+            "Reading between the stack frames",
+            "Negotiating with NullPointerException",
+            "Herding stray threads",
+            "Warming up the hamster wheel",
+            "Decoding ancient TODO comments",
+            "Convincing Java it's not a bug",
+            "Checking under the couch cushions for clues",
+            "Feeding tokens to the code gremlins",
+            "Aligning the cosmic indents",
+            "Calibrating the flux capacitor",
+            "Poking the AST with a stick",
+            "Staring intensely at your code",
+            "Doing wizard math in the background",
+            "Compiling thoughts at O(1) speed",
+            "Searching for the missing bracket",
+            "Channeling senior engineer energy",
+            "Simulating 1000 browser tabs in my head",
+            "Inspecting pixels with a magnifying glass",
+            "Whispering sweet nothings to the JVM",
+            "Refilling the coffee mug",
+            "Connecting the dots (and the imports)",
+            "Turning coffee into clean diffs"
+    );
+    private static final AtomicInteger LAST_THINKING_INDEX = new AtomicInteger(-1);
+
+    public static String nextThinkingStatus(int stepNumber) {
+        int size = THINKING_PHRASES.size();
+        int prev = LAST_THINKING_INDEX.get();
+        int idx = ThreadLocalRandom.current().nextInt(size);
+        if (size > 1 && idx == prev) {
+            idx = (idx + 1 + ThreadLocalRandom.current().nextInt(size - 1)) % size;
+        }
+        LAST_THINKING_INDEX.set(idx);
+        String phrase = THINKING_PHRASES.get(idx);
+        return stepNumber > 1 ? phrase + " (step " + stepNumber + ")..." : phrase + "...";
+    }
+
+    private static final String BASE_SYSTEM_PROMPT = """
         You are an autonomous software engineering agent running inside IntelliJ IDEA.
 
         You solve tasks step-by-step using the provided tools:
@@ -39,6 +88,7 @@ public final class StandaloneCodingAgent {
 
         WORKFLOW & RULES:
         - Always search with search_files rather than guessing file paths.
+        - Prefer the built-in tools (search_files, list_files, read_file, edit_file, write_file) instead of shell commands for inspecting, searching, or modifying files.
         - Before editing or overwriting an existing file, read it first (files pre-loaded via @file are already read).
         - Note: read_file output prefixes lines with "<line_number> | ". Do NOT include the "<line_number> | " prefix in edit_file's old_text or new_text.
         - Keep old_text minimal yet unique (enough surrounding lines so it matches only once in the file).
@@ -52,6 +102,42 @@ public final class StandaloneCodingAgent {
           {"thought":"...","action":"run_command","command":"...","cwd":".","reason":"..."}
           {"thought":"...","action":"finish","message":"..."}
         """;
+
+    static String buildSystemPrompt(String osName, String osArch) {
+        String safeOs = (osName == null || osName.isBlank()) ? "Unknown" : osName.trim();
+        String safeArch = (osArch == null || osArch.isBlank()) ? "" : " (" + osArch.trim() + ")";
+        boolean isWindows = safeOs.toLowerCase(Locale.ROOT).contains("win");
+
+        if (isWindows) {
+            return BASE_SYSTEM_PROMPT + """
+
+                ENVIRONMENT & SHELL RULES:
+                - Operating System: %s%s
+                - Shell used by run_command: Windows cmd.exe (cmd.exe /c)
+                - NEVER emit Unix/POSIX-only commands (such as ls, grep, sed, awk, cat, head, tail, find, rm -rf, chmod, export, or single-quoted bash syntax) in run_command.
+                - Use valid Windows cmd.exe syntax (e.g., dir, type, findstr, del, gradlew.bat, mvn, git) or invoke PowerShell explicitly via: powershell -NoProfile -Command "..."
+                - Use double quotes (") instead of single quotes (') for cmd.exe arguments, and remember cmd.exe does not expand ~ or $VAR (use %%VAR%%).
+                - Maven (mvn) and Java are available in run_command (IntelliJ's bundled Maven/JDK are added automatically when not on global PATH).
+                """.formatted(safeOs, safeArch);
+        }
+
+        return BASE_SYSTEM_PROMPT + """
+
+            ENVIRONMENT & SHELL RULES:
+            - Operating System: %s%s
+            - Shell used by run_command: POSIX sh (sh -c)
+            - Use standard POSIX shell syntax (e.g., mvn, ./gradlew, git).
+            - Maven (mvn) and Java are available in run_command (IntelliJ's bundled Maven/JDK are added automatically when not on global PATH).
+            """.formatted(safeOs, safeArch);
+    }
+
+    private static String currentSystemPrompt() {
+        return buildSystemPrompt(System.getProperty("os.name", ""), System.getProperty("os.arch", ""));
+    }
+
+    private static boolean isWindowsHost() {
+        return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+    }
 
     private final Path projectRoot;
     private final WorkspaceFileService files;
@@ -86,7 +172,7 @@ public final class StandaloneCodingAgent {
             stateEpoch++;
             messages.clear();
             readFiles.clear();
-            messages.add(contextManager.createMessage("system", SYSTEM_PROMPT));
+            messages.add(contextManager.createMessage("system", currentSystemPrompt()));
         }
     }
 
@@ -133,14 +219,18 @@ public final class StandaloneCodingAgent {
             messages.clear();
             readFiles.clear();
             if (savedMessages == null || savedMessages.isEmpty()) {
-                messages.add(contextManager.createMessage("system", SYSTEM_PROMPT));
+                messages.add(contextManager.createMessage("system", currentSystemPrompt()));
             } else {
                 boolean hasSystem = "system".equals(OpenAiClient.getString(savedMessages.get(0), "role"));
                 if (!hasSystem) {
-                    messages.add(contextManager.createMessage("system", SYSTEM_PROMPT));
+                    messages.add(contextManager.createMessage("system", currentSystemPrompt()));
                 }
-                for (JsonObject msg : savedMessages) {
-                    messages.add(msg.deepCopy());
+                for (int i = 0; i < savedMessages.size(); i++) {
+                    JsonObject msg = savedMessages.get(i).deepCopy();
+                    if (i == 0 && hasSystem && !OpenAiClient.getString(msg, "content").contains("ENVIRONMENT & SHELL RULES:")) {
+                        msg.addProperty("content", currentSystemPrompt());
+                    }
+                    messages.add(msg);
                 }
             }
             readFiles.addAll(resolvedReadFiles);
@@ -179,7 +269,11 @@ public final class StandaloneCodingAgent {
 
         StringBuilder initialTurnInput = new StringBuilder();
         if (getMessageCount() <= 1) {
-            initialTurnInput.append("WORKSPACE ROOT: ")
+            String osName = System.getProperty("os.name", "Unknown");
+            String shellLabel = isWindowsHost() ? "Windows cmd.exe (cmd.exe /c)" : "POSIX sh (sh -c)";
+            initialTurnInput.append("OPERATING SYSTEM: ").append(osName)
+                    .append("\nSHELL: ").append(shellLabel)
+                    .append("\nWORKSPACE ROOT: ")
                     .append(projectRoot.toString().replace('\\', '/'))
                     .append("\nTOP-LEVEL MODULES/DIRECTORIES:\n")
                     .append(files.listTopLevelEntries(projectRoot))
@@ -228,7 +322,7 @@ public final class StandaloneCodingAgent {
 
             try {
                 List<JsonObject> requestMessages = prepareMessagesForLlm(turnEpoch);
-                callback.onStatus("Thinking (step " + (step + 1) + ")...");
+                callback.onStatus(nextThinkingStatus(step + 1));
 
                 LlmClient.LlmResponse response = llm.complete(
                         modelName, requestMessages, toolDefinitions,
@@ -968,11 +1062,17 @@ public final class StandaloneCodingAgent {
         tools.add(toolSpec("write_file", "Create a new file or overwrite an entire small file. Requires user approval.", writeProps, List.of("path", "content")));
 
         Map<String, JsonObject> runProps = new LinkedHashMap<>();
-        runProps.put("command", prop("string", "Shell command to execute"));
+        boolean win = isWindowsHost();
+        runProps.put("command", prop("string", win
+                ? "Windows cmd.exe command to execute (do NOT use Unix commands like ls, grep, cat, head, tail, or rm -rf)"
+                : "POSIX sh command to execute"));
         runProps.put("cwd", prop("string", "Optional relative working directory (default '.')"));
         runProps.put("timeout_seconds", prop("integer", "Optional timeout in seconds (default 120)"));
         runProps.put("reason", prop("string", "Short explanation of why this command is needed"));
-        tools.add(toolSpec("run_command", "Run a shell command inside the workspace (e.g., mvn test-compile, mvn test, git diff).", runProps, List.of("command")));
+        tools.add(toolSpec("run_command", win
+                ? "Run a Windows cmd.exe shell command inside the workspace (e.g., mvn test-compile, mvn test, git status, dir). Never use Unix-only commands."
+                : "Run a POSIX sh shell command inside the workspace (e.g., mvn test-compile, mvn test, git diff).",
+                runProps, List.of("command")));
 
         Map<String, JsonObject> finishProps = new LinkedHashMap<>();
         finishProps.put("message", prop("string", "Clear summary of all changes and findings"));

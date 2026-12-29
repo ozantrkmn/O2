@@ -407,6 +407,47 @@ class StandaloneEngineTest {
                 parsed.calls().get(1).args().get("command").getAsString());
     }
 
+    @Test
+    void commandRunnerAddsBundledMaven3AndProjectJdkToEnvironment(@TempDir Path tempDir) throws Exception {
+        Path mavenBin = tempDir.resolve("idea/plugins/maven-plugin/lib/maven3/bin");
+        Path projectJdkBin = tempDir.resolve("jdk17/bin");
+        Path jbrBin = tempDir.resolve("idea/jbr/bin");
+        Files.createDirectories(mavenBin);
+        Files.createDirectories(projectJdkBin);
+        Files.createDirectories(jbrBin);
+        Files.writeString(mavenBin.resolve("mvn.cmd"), "@echo off", StandardCharsets.UTF_8);
+        Files.writeString(projectJdkBin.resolve("java.exe"), "", StandardCharsets.UTF_8);
+        Files.writeString(jbrBin.resolve("java.exe"), "", StandardCharsets.UTF_8);
+
+        java.util.Map<String, String> env = new java.util.LinkedHashMap<>();
+        env.put("Path", "C:\\Windows\\System32");
+
+        CommandRunner.EnvironmentConfig cfg = new CommandRunner.EnvironmentConfig(
+                tempDir.resolve("idea"),
+                tempDir.resolve("jdk17"),
+                tempDir.resolve("idea/jbr"));
+
+        CommandRunner.applyEnvironment(env, cfg, true);
+
+        assertEquals(tempDir.resolve("jdk17").toAbsolutePath().normalize().toString(), env.get("JAVA_HOME"));
+        assertEquals(tempDir.resolve("idea/plugins/maven-plugin/lib/maven3").toAbsolutePath().normalize().toString(), env.get("MAVEN_HOME"));
+        assertTrue(env.get("Path").contains(mavenBin.toAbsolutePath().normalize().toString()));
+        assertTrue(env.get("Path").contains(projectJdkBin.toAbsolutePath().normalize().toString()));
+    }
+
+    @Test
+    void systemPromptIncludesOperatingSystemAndShellRules() {
+        String winPrompt = StandaloneCodingAgent.buildSystemPrompt("Windows 11", "amd64");
+        assertTrue(winPrompt.contains("Windows 11"));
+        assertTrue(winPrompt.contains("Windows cmd.exe"));
+        assertTrue(winPrompt.contains("NEVER emit Unix/POSIX-only commands"));
+
+        String linuxPrompt = StandaloneCodingAgent.buildSystemPrompt("Linux", "amd64");
+        assertTrue(linuxPrompt.contains("Linux"));
+        assertTrue(linuxPrompt.contains("POSIX sh"));
+        assertFalse(linuxPrompt.contains("Windows cmd.exe"));
+    }
+
     private static LlmClient.LlmResponse textResp(String content) {
         JsonObject msg = new JsonObject();
         msg.addProperty("role", "assistant");

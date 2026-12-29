@@ -4,14 +4,20 @@ import com.o2.agent.plugin.AgentConfigurable;
 import com.o2.agent.plugin.AgentSettings;
 import com.o2.agent.plugin.engine.AgentCallback;
 import com.o2.agent.plugin.engine.ChatHistoryStore;
+import com.o2.agent.plugin.engine.CommandRunner;
+import com.o2.agent.plugin.engine.ContextManager;
+import com.o2.agent.plugin.engine.LlmClient;
 import com.o2.agent.plugin.engine.OpenAiClient;
 import com.o2.agent.plugin.engine.StandaloneCodingAgent;
+import com.o2.agent.plugin.engine.WebUiAuthClient;
+import com.o2.agent.plugin.engine.WebUiLlmClient;
 import com.o2.agent.plugin.engine.WorkspaceFileService;
 import com.intellij.diff.DiffContentFactory;
 import com.intellij.diff.DiffManager;
 import com.intellij.diff.contents.DiffContent;
 import com.intellij.diff.requests.SimpleDiffRequest;
 import com.intellij.icons.AllIcons;
+import com.intellij.ide.BrowserUtil;
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.application.PathManager;
@@ -20,6 +26,8 @@ import com.intellij.openapi.fileEditor.FileEditorManager;
 import com.intellij.openapi.fileTypes.FileTypeManager;
 import com.intellij.openapi.options.ShowSettingsUtil;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.projectRoots.Sdk;
+import com.intellij.openapi.roots.ProjectRootManager;
 import com.intellij.openapi.ui.ComboBox;
 import com.intellij.openapi.ui.Messages;
 import com.intellij.openapi.vfs.LocalFileSystem;
@@ -43,6 +51,7 @@ import javax.swing.Box;
 import javax.swing.BoxLayout;
 import javax.swing.DefaultComboBoxModel;
 import javax.swing.DefaultListModel;
+import javax.swing.Icon;
 import javax.swing.JButton;
 import javax.swing.JEditorPane;
 import javax.swing.JList;
@@ -57,6 +66,7 @@ import javax.swing.Timer;
 import javax.swing.border.CompoundBorder;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
+import javax.swing.event.HyperlinkEvent;
 import javax.swing.text.html.HTMLEditorKit;
 import java.awt.BorderLayout;
 import java.awt.CardLayout;
@@ -78,6 +88,8 @@ import java.awt.event.KeyAdapter;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -134,6 +146,8 @@ public final class AgentPanel extends JPanel implements Disposable {
     private ChatHistoryStore.ChatSession currentSession;
 
     private final ComboBox<String> modelCombo;
+    private final JButton accountBtn;
+    private final JBLabel modeBadgeLabel;
     private final JBLabel chatTitleLabel;
     private final CardLayout contentCards;
     private final JPanel contentCardPanel;
@@ -162,6 +176,7 @@ public final class AgentPanel extends JPanel implements Disposable {
     private final List<Path> attachedFiles = new ArrayList<>();
     private final JBCheckBox autoApproveCheckBox;
     private final JBCheckBox autoApproveCommandsCheckBox;
+    private final RoundedPanel statusPill;
     private final JBLabel statusLabel;
     private final JBTextArea inputArea;
     private final JBScrollPane inputScroll;
@@ -184,8 +199,11 @@ public final class AgentPanel extends JPanel implements Disposable {
     private final AtomicBoolean autoApproveCommands = new AtomicBoolean(false);
     private final AtomicLong activeTurnId = new AtomicLong(0L);
 
-    private volatile OpenAiClient cachedClient;
+    private volatile LlmClient cachedClient;
     private volatile String cachedClientKey = "";
+    private final AtomicLong modelLoadSeq = new AtomicLong(0L);
+    private volatile boolean webSessionExpired = false;
+    private String lastAuthFingerprint = "";
     private volatile CompletableFuture<Boolean> pendingApproval;
     private volatile ApprovalKind pendingApprovalKind = ApprovalKind.NONE;
     private volatile Runnable currentDiffAction;
@@ -196,7 +214,11 @@ public final class AgentPanel extends JPanel implements Disposable {
         String basePath = project.getBasePath();
         this.projectRoot = basePath != null ? Path.of(basePath) : Path.of(System.getProperty("user.home"));
         this.fileService = new WorkspaceFileService();
-        this.agent = new StandaloneCodingAgent(projectRoot);
+        this.agent = new StandaloneCodingAgent(
+                projectRoot,
+                this.fileService,
+                new ContextManager(),
+                new CommandRunner(this::resolveIdeCommandEnvironment));
         this.historyStore = new ChatHistoryStore(
                 ChatHistoryStore.projectStorageDir(PathManager.getConfigDir(), projectRoot));
         this.chatFontSize = clampFontSize(AgentSettings.getInstance().getState().chatFontSize);
@@ -214,10 +236,13 @@ public final class AgentPanel extends JPanel implements Disposable {
         modelCombo = new ComboBox<>();
         modelCombo.setEditable(true);
         modelCombo.setPrototypeDisplayValue("gpt-4o-mini-2024-07-18");
-        populateDefaultModels();
+        populateDefaultModels(true);
 
         JPanel topRightButtons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
         topRightButtons.setOpaque(false);
+
+        accountBtn = iconButton(AllIcons.General.User, "Sign in with Web Browser (Open WebUI / SSO)");
+        accountBtn.addActionListener(e -> onOpenWebLoginDialog());
 
         JButton refreshModelsBtn = iconButton(AllIcons.Actions.Refresh, "Refresh available models from server");
         refreshModelsBtn.addActionListener(e -> loadModelsAsync());
@@ -231,11 +256,10 @@ public final class AgentPanel extends JPanel implements Disposable {
         JButton settingsBtn = iconButton(AllIcons.General.Settings, "O2 Settings");
         settingsBtn.addActionListener(e -> {
             ShowSettingsUtil.getInstance().showSettingsDialog(project, AgentConfigurable.class);
-            populateDefaultModels();
-            syncSettingsToUi();
-            loadModelsAsync();
+            onSettingsChanged();
         });
 
+        topRightButtons.add(accountBtn);
         topRightButtons.add(refreshModelsBtn);
         topRightButtons.add(historyBtn);
         topRightButtons.add(newChatBtn);
@@ -244,7 +268,7 @@ public final class AgentPanel extends JPanel implements Disposable {
         topBar.add(modelCombo, BorderLayout.CENTER);
         topBar.add(topRightButtons, BorderLayout.EAST);
 
-        // Active chat title strip (click title to open chat history; plugin version & switcher on right)
+        // Active chat title strip (click title to open chat history; mode badge, plugin version & switcher on right)
         JPanel titleStrip = new JPanel(new BorderLayout(6, 0));
         titleStrip.setBorder(new CompoundBorder(
                 BorderFactory.createMatteBorder(0, 0, 1, 0, JBColor.border()),
@@ -265,6 +289,21 @@ public final class AgentPanel extends JPanel implements Disposable {
         JPanel titleRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
         titleRight.setOpaque(false);
 
+        modeBadgeLabel = new JBLabel();
+        modeBadgeLabel.setFont(getChatSmallFont().deriveFont(Font.BOLD));
+        modeBadgeLabel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        modeBadgeLabel.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                if (AgentSettings.getInstance().isWebBrowserMode()) {
+                    onOpenWebLoginDialog();
+                } else {
+                    ShowSettingsUtil.getInstance().showSettingsDialog(project, AgentConfigurable.class);
+                    onSettingsChanged();
+                }
+            }
+        });
+
         String pluginVersion = AgentSettings.getPluginVersion();
         JBLabel versionLabel = new JBLabel("v" + pluginVersion);
         versionLabel.setForeground(MUTED_TEXT);
@@ -282,6 +321,10 @@ public final class AgentPanel extends JPanel implements Disposable {
             }
         });
 
+        titleRight.add(modeBadgeLabel);
+        titleRight.add(new JBLabel("·") {{
+            setForeground(MUTED_TEXT);
+        }});
         titleRight.add(versionLabel);
         titleRight.add(new JBLabel("·") {{
             setForeground(MUTED_TEXT);
@@ -294,6 +337,9 @@ public final class AgentPanel extends JPanel implements Disposable {
         headerContainer.add(topBar);
         headerContainer.add(titleStrip);
         add(headerContainer, BorderLayout.NORTH);
+        lastAuthFingerprint = computeAuthFingerprint(AgentSettings.getInstance());
+        updateAuthIndicators();
+        AgentSettings.getInstance().addChangeListener(this, this::onSettingsChanged);
 
         // --- Center Card Container (CHAT vs HISTORY) ---
         contentCards = new CardLayout();
@@ -324,7 +370,26 @@ public final class AgentPanel extends JPanel implements Disposable {
                 transcriptPanel.revalidate();
             }
         });
-        chatViewPanel.add(transcriptScroll, BorderLayout.CENTER);
+
+        statusLabel = new JBLabel("Ready");
+        statusLabel.setFont(getChatBodyFont(Font.BOLD).deriveFont((float) Math.max(11, chatFontSize - 1)));
+        statusLabel.setIconTextGap(JBUI.scale(7));
+
+        statusPill = new RoundedPanel(new BorderLayout(8, 0), TOOL_BG, CARD_BORDER, 10);
+        statusPill.setBorder(JBUI.Borders.empty(6, 10));
+        statusPill.add(statusLabel, BorderLayout.CENTER);
+        setStatusMessage("Ready");
+
+        JPanel chatStatusWrapper = new JPanel(new BorderLayout());
+        chatStatusWrapper.setBackground(UIUtil.getPanelBackground());
+        chatStatusWrapper.setBorder(JBUI.Borders.empty(4, 10, 8, 10));
+        chatStatusWrapper.add(statusPill, BorderLayout.CENTER);
+
+        JPanel chatBoxArea = new JPanel(new BorderLayout());
+        chatBoxArea.setBackground(UIUtil.getPanelBackground());
+        chatBoxArea.add(transcriptScroll, BorderLayout.CENTER);
+        chatBoxArea.add(chatStatusWrapper, BorderLayout.SOUTH);
+        chatViewPanel.add(chatBoxArea, BorderLayout.CENTER);
 
         // --- Bottom Area (Approval Banner + Composer) ---
         JPanel bottomContainer = new JPanel();
@@ -564,22 +629,8 @@ public final class AgentPanel extends JPanel implements Disposable {
         inputRow.add(inputScroll, BorderLayout.CENTER);
         inputRow.add(sendOrStopButton, BorderLayout.EAST);
 
-        statusLabel = new JBLabel("Ready");
-        statusLabel.setForeground(MUTED_TEXT);
-        statusLabel.setFont(getChatSmallFont());
-
-        JBLabel shortcutHint = new JBLabel("Enter send · Shift+Enter newline");
-        shortcutHint.setForeground(MUTED_TEXT);
-        shortcutHint.setFont(getChatSmallFont());
-
-        JPanel statusRow = new JPanel(new BorderLayout(6, 0));
-        statusRow.setBorder(JBUI.Borders.emptyTop(2));
-        statusRow.add(statusLabel, BorderLayout.CENTER);
-        statusRow.add(shortcutHint, BorderLayout.EAST);
-
         composer.add(composerTop, BorderLayout.NORTH);
         composer.add(inputRow, BorderLayout.CENTER);
-        composer.add(statusRow, BorderLayout.SOUTH);
         bottomContainer.add(composer);
 
         chatViewPanel.add(bottomContainer, BorderLayout.SOUTH);
@@ -728,7 +779,7 @@ public final class AgentPanel extends JPanel implements Disposable {
         transcriptPanel.revalidate();
         transcriptPanel.repaint();
         updateChatTitleHeader();
-        statusLabel.setText("Ready");
+        setStatusMessage("Ready");
         showChatView();
     }
 
@@ -762,7 +813,7 @@ public final class AgentPanel extends JPanel implements Disposable {
         transcriptPanel.revalidate();
         transcriptPanel.repaint();
         updateChatTitleHeader();
-        statusLabel.setText("Ready");
+        setStatusMessage("Ready");
         showChatView();
     }
 
@@ -950,11 +1001,235 @@ public final class AgentPanel extends JPanel implements Disposable {
     }
 
     private void addWelcomeCard() {
-        String apiKey = AgentSettings.getInstance().getApiKey();
-        String msg = apiKey.isEmpty()
-                ? "**Welcome to O2!**\n\nClick the **Settings** icon in the top-right to configure your API key and endpoint, then ask anything about your project."
-                : "**Ready to help** with `" + project.getName() + "`.\n\n- Type `@` to attach project files\n- Adjust chat font size and auto-approve defaults in **Settings**\n- Click **Chats ▾** to switch between saved conversations";
-        addMessageCard("O2", msg, ASSISTANT_BG, ACCENT_BLUE, false);
+        AgentSettings settings = AgentSettings.getInstance();
+        if (!settings.isConfigured()) {
+            String msg = "**Welcome to O2!**\n\nConnect using an **OpenAI-compatible API key** in Settings, or click **Sign In with Browser** to log into any Open WebUI / SSO portal.";
+            RoundedPanel card = new RoundedPanel(new BorderLayout(0, 8), ASSISTANT_BG, CARD_BORDER, 10);
+            card.setBorder(JBUI.Borders.empty(10, 12));
+            card.setAlignmentX(Component.LEFT_ALIGNMENT);
+
+            JBLabel senderLabel = new JBLabel("O2");
+            senderLabel.setFont(getChatSmallFont().deriveFont(Font.BOLD));
+            senderLabel.setForeground(ACCENT_BLUE);
+
+            JButton browserSignInBtn = new JButton("Sign In with Browser", AllIcons.General.User);
+            browserSignInBtn.putClientProperty("JButton.buttonType", "default");
+            browserSignInBtn.addActionListener(e -> onOpenWebLoginDialog());
+
+            JButton configureKeyBtn = new JButton("Configure API Key", AllIcons.General.Settings);
+            configureKeyBtn.addActionListener(e -> {
+                ShowSettingsUtil.getInstance().showSettingsDialog(project, AgentConfigurable.class);
+                onSettingsChanged();
+            });
+
+            JPanel btnRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+            btnRow.setOpaque(false);
+            btnRow.add(browserSignInBtn);
+            btnRow.add(configureKeyBtn);
+
+            card.add(senderLabel, BorderLayout.NORTH);
+            card.add(createMarkdownPane(msg, ASSISTANT_BG), BorderLayout.CENTER);
+            card.add(btnRow, BorderLayout.SOUTH);
+            appendCard(card);
+        } else {
+            String authInfo;
+            if (settings.isWebBrowserMode()) {
+                WebUiAuthClient.SavedSession saved = settings.getSavedWebSession();
+                authInfo = saved != null
+                        ? "\n\nSigned in via browser as **" + saved.displayIdentity() + "** (`" + saved.portalUrl() + "`)."
+                        : "";
+            } else {
+                String baseUrl = settings.getState().baseUrl;
+                authInfo = (baseUrl != null && !baseUrl.isBlank())
+                        ? "\n\nConnected via API key (`" + baseUrl + "`)."
+                        : "";
+            }
+            String msg = "**Ready to help** with `" + project.getName() + "`." + authInfo
+                    + "\n\n- Type `@` to attach project files\n- Switch between **API Key** and **Web Browser Login** anytime in **Settings**\n- Click **Chats ▾** to switch between saved conversations";
+            addMessageCard("O2", msg, ASSISTANT_BG, ACCENT_BLUE, false);
+        }
+    }
+
+    private void refreshWelcomeCardIfEmpty() {
+        if (currentSession != null && currentSession.transcript.isEmpty()) {
+            transcriptPanel.removeAll();
+            addWelcomeCard();
+            transcriptPanel.revalidate();
+            transcriptPanel.repaint();
+        }
+    }
+
+    private void onOpenWebLoginDialog() {
+        AgentSettings settings = AgentSettings.getInstance();
+        WebUiLoginDialog dialog = new WebUiLoginDialog(project, settings.getState().portalUrl, false);
+        if (!dialog.showAndGet()) {
+            return;
+        }
+        webSessionExpired = false;
+        WebUiAuthClient.SavedSession saved = settings.getSavedWebSession();
+        WebUiLlmClient authedClient = dialog.getAuthenticatedClient();
+        if (authedClient != null && saved != null) {
+            cachedClient = authedClient;
+            cachedClientKey = buildWebClientCacheKey(settings, saved);
+        }
+        lastAuthFingerprint = computeAuthFingerprint(settings);
+        List<String> models = dialog.getDiscoveredModels();
+        applyDiscoveredModels(settings, models, true);
+        updateAuthIndicators();
+        refreshWelcomeCardIfEmpty();
+        WebUiAuthClient.AuthSession session = dialog.getAuthenticatedSession();
+        String identity = session != null ? session.displayIdentity() : settings.getState().signedInUserDisplay;
+        setStatusMessage("Signed in as " + identity + " (" + models.size() + " models)");
+    }
+
+    private void onSettingsChanged() {
+        Runnable update = () -> {
+            AgentSettings settings = AgentSettings.getInstance();
+            syncSettingsToUi();
+
+            String newFingerprint = computeAuthFingerprint(settings);
+            boolean authChanged = !newFingerprint.equals(lastAuthFingerprint);
+            if (authChanged) {
+                lastAuthFingerprint = newFingerprint;
+                webSessionExpired = false;
+                String expectedKey = computeExpectedClientCacheKey(settings);
+                if (!expectedKey.equals(cachedClientKey)) {
+                    cachedClient = null;
+                    cachedClientKey = "";
+                }
+                populateDefaultModels(true);
+                refreshWelcomeCardIfEmpty();
+                if (settings.isConfigured()) {
+                    loadModelsAsync();
+                } else {
+                    setStatusMessage(settings.isWebBrowserMode() ? "Signed out" : "API key not configured");
+                }
+            }
+            updateAuthIndicators();
+        };
+        if (SwingUtilities.isEventDispatchThread()) {
+            update.run();
+        } else {
+            SwingUtilities.invokeLater(update);
+        }
+    }
+
+    private String computeAuthFingerprint(AgentSettings settings) {
+        AgentSettings.State s = settings.getState();
+        if (settings.isWebBrowserMode()) {
+            WebUiAuthClient.SavedSession saved = settings.getSavedWebSession();
+            if (saved == null || !saved.hasAuthMaterial()) {
+                return "WEB|NONE|" + (s.portalUrl == null ? "" : s.portalUrl.trim());
+            }
+            return "WEB|" + saved.portalUrl() + "|" + saved.authenticatedAtMs() + "|" + saved.bearerToken().hashCode();
+        }
+        String apiKey = settings.getApiKey();
+        return "API|" + (s.baseUrl == null ? "" : s.baseUrl.trim()) + "|" + (apiKey.isEmpty() ? "NONE" : apiKey.hashCode());
+    }
+
+    private String computeExpectedClientCacheKey(AgentSettings settings) {
+        AgentSettings.State s = settings.getState();
+        if (settings.isWebBrowserMode()) {
+            WebUiAuthClient.SavedSession saved = settings.getSavedWebSession();
+            if (saved == null || !saved.hasAuthMaterial()) {
+                return "";
+            }
+            return buildWebClientCacheKey(settings, saved);
+        }
+        String apiKey = settings.getApiKey();
+        if (apiKey.isEmpty()) {
+            return "";
+        }
+        return "API|" + s.baseUrl + "|" + s.defaultModel + "|" + s.timeoutSeconds + "|" + apiKey.hashCode();
+    }
+
+    private void updateAuthIndicators() {
+        AgentSettings settings = AgentSettings.getInstance();
+        Color dotColor;
+        if (settings.isWebBrowserMode()) {
+            WebUiAuthClient.SavedSession saved = settings.getSavedWebSession();
+            if (saved != null && saved.hasAuthMaterial() && !webSessionExpired) {
+                dotColor = SUCCESS_COLOR;
+                String shortUser = saved.userName() != null && !saved.userName().isBlank()
+                        ? saved.userName()
+                        : saved.displayIdentity();
+                if (shortUser.length() > 16) {
+                    shortUser = shortUser.substring(0, 15) + "…";
+                }
+                modeBadgeLabel.setText("● Web · " + shortUser);
+                modeBadgeLabel.setForeground(SUCCESS_COLOR);
+                String tip = "Web Browser mode: signed in as " + saved.displayIdentity()
+                        + " (" + saved.portalUrl() + ") — click to re-authenticate or switch account";
+                modeBadgeLabel.setToolTipText(tip);
+                accountBtn.setToolTipText(tip);
+            } else if (webSessionExpired) {
+                dotColor = APPROVAL_BORDER;
+                modeBadgeLabel.setText("○ Session expired");
+                modeBadgeLabel.setForeground(APPROVAL_BORDER);
+                String tip = "Web Browser session expired — click to sign in again";
+                modeBadgeLabel.setToolTipText(tip);
+                accountBtn.setToolTipText(tip);
+            } else {
+                dotColor = APPROVAL_BORDER;
+                modeBadgeLabel.setText("○ Web · Sign in");
+                modeBadgeLabel.setForeground(APPROVAL_BORDER);
+                String tip = "Web Browser mode: not signed in — click to sign in";
+                modeBadgeLabel.setToolTipText(tip);
+                accountBtn.setToolTipText(tip);
+            }
+        } else {
+            String apiKey = settings.getApiKey();
+            if (!apiKey.isEmpty()) {
+                dotColor = USER_ACCENT;
+                modeBadgeLabel.setText("● API Key");
+                modeBadgeLabel.setForeground(USER_ACCENT);
+                String baseUrl = settings.getState().baseUrl;
+                modeBadgeLabel.setToolTipText("API Key mode active (" + baseUrl + ") — click to open Settings");
+                accountBtn.setToolTipText("API Key mode active (" + baseUrl + ") — click to sign in via Web Browser instead");
+            } else {
+                dotColor = MUTED_TEXT;
+                modeBadgeLabel.setText("○ Not configured");
+                modeBadgeLabel.setForeground(MUTED_TEXT);
+                modeBadgeLabel.setToolTipText("Not configured — click to open Settings");
+                accountBtn.setToolTipText("Sign in with Web Browser (Open WebUI / SSO)");
+            }
+        }
+        accountBtn.setIcon(new StatusDotIcon(AllIcons.General.User, dotColor));
+        accountBtn.revalidate();
+        accountBtn.repaint();
+        modeBadgeLabel.revalidate();
+        modeBadgeLabel.repaint();
+    }
+
+    private CommandRunner.EnvironmentConfig resolveIdeCommandEnvironment() {
+        Path ideHome = null;
+        try {
+            String homeStr = PathManager.getHomePath();
+            if (homeStr != null && !homeStr.isBlank()) {
+                ideHome = Path.of(homeStr);
+            }
+        } catch (Exception ignored) {
+        }
+
+        Path projectJdk = null;
+        try {
+            Sdk sdk = ProjectRootManager.getInstance(project).getProjectSdk();
+            if (sdk != null && sdk.getHomePath() != null && !sdk.getHomePath().isBlank()) {
+                projectJdk = Path.of(sdk.getHomePath());
+            }
+        } catch (Exception ignored) {
+        }
+
+        Path fallbackJava = null;
+        try {
+            String jh = System.getProperty("java.home");
+            if (jh != null && !jh.isBlank()) {
+                fallbackJava = Path.of(jh);
+            }
+        } catch (Exception ignored) {
+        }
+
+        return new CommandRunner.EnvironmentConfig(ideHome, projectJdk, fallbackJava);
     }
 
     private void onNewChat() {
@@ -972,12 +1247,12 @@ public final class AgentPanel extends JPanel implements Disposable {
     private void onAttachActiveFile() {
         VirtualFile[] selected = FileEditorManager.getInstance(project).getSelectedFiles();
         if (selected.length == 0) {
-            statusLabel.setText("No active editor file");
+            setStatusMessage("No active editor file");
             return;
         }
         Path p = Path.of(selected[0].getPath()).toAbsolutePath().normalize();
         if (!p.startsWith(projectRoot)) {
-            statusLabel.setText("Active file is outside project");
+            setStatusMessage("Active file is outside project");
             return;
         }
         if (!attachedFiles.contains(p)) {
@@ -1010,15 +1285,23 @@ public final class AgentPanel extends JPanel implements Disposable {
         }
 
         AgentSettings settings = AgentSettings.getInstance();
-        String apiKey = settings.getApiKey();
-        if (apiKey.isEmpty()) {
-            addErrorCard("API key is not configured yet. Click 'Open Settings' to enter your API key.");
+        LlmClient client = resolveActiveClient(settings, true);
+        if (client == null) {
+            if (settings.isWebBrowserMode()) {
+                addErrorCard("You are not signed in yet. Click 'Sign In with Browser' or switch to API Key mode in Settings.");
+            } else {
+                addErrorCard("API key is not configured yet. Click 'Open Settings' to enter your API key, or click 'Sign In with Browser'.");
+            }
             return;
         }
 
         String selectedModel = getSelectedModel();
         if (selectedModel.isEmpty()) {
             selectedModel = settings.getState().defaultModel;
+        }
+        if (selectedModel == null || selectedModel.isBlank()) {
+            addErrorCard("No model selected yet. Click Refresh, Sign In with Browser, or configure a default model in Settings.");
+            return;
         }
 
         List<Path> turnAttachments = new ArrayList<>(attachedFiles);
@@ -1052,7 +1335,6 @@ public final class AgentPanel extends JPanel implements Disposable {
         scrollToBottom();
         recordAndPersist(ChatHistoryStore.ItemKind.USER, "You", displayStr, true);
 
-        OpenAiClient client = getOrCreateClient(settings, apiKey);
         String effectiveModel = selectedModel;
 
         long turnId = activeTurnId.incrementAndGet();
@@ -1080,24 +1362,84 @@ public final class AgentPanel extends JPanel implements Disposable {
     private void onStop() {
         cancelled.set(true);
         resolveApproval(false);
-        statusLabel.setText("Stopping...");
+        setStatusMessage("Stopping...");
     }
 
     private void updateRunningUi(boolean isRunning) {
         if (isRunning) {
             sendOrStopButton.setText("Stop");
             sendOrStopButton.setIcon(AllIcons.Actions.Suspend);
-            statusLabel.setIcon(AnimatedIcon.Default.INSTANCE);
+            setStatusMessage(StandaloneCodingAgent.nextThinkingStatus(1));
         } else {
             sendOrStopButton.setText("Send");
             sendOrStopButton.setIcon(AllIcons.Actions.Execute);
-            statusLabel.setIcon(null);
+            String cur = statusLabel.getText();
+            String lower = cur == null ? "" : cur.toLowerCase();
+            if (lower.contains("cancelled") || lower.contains("expired") || lower.contains("signed out")) {
+                setStatusMessage(cur);
+            } else {
+                setStatusMessage("Ready");
+            }
         }
     }
 
-    private OpenAiClient getOrCreateClient(AgentSettings settings, String apiKey) {
+    private void setStatusMessage(String text) {
+        String normalized = (text == null || text.isBlank()) ? "Ready" : text.trim();
+        statusLabel.setText(normalized);
+        String lower = normalized.toLowerCase();
+        if (running.get()) {
+            statusLabel.setIcon(AnimatedIcon.Default.INSTANCE);
+            statusLabel.setForeground(USER_ACCENT);
+            statusPill.setColors(USER_BG, USER_BORDER);
+        } else if (lower.contains("expired") || lower.contains("signed out") || lower.contains("not configured")
+                || lower.contains("cancelled") || lower.contains("outside") || lower.contains("no active")
+                || lower.contains("error") || lower.contains("failed")) {
+            statusLabel.setIcon(AllIcons.General.Warning);
+            statusLabel.setForeground(UIUtil.getLabelForeground());
+            statusPill.setColors(APPROVAL_BG, APPROVAL_BORDER);
+        } else {
+            statusLabel.setIcon(new CircleDotIcon(SUCCESS_COLOR, 8));
+            statusLabel.setForeground(UIUtil.getLabelForeground());
+            statusPill.setColors(TOOL_BG, CARD_BORDER);
+        }
+        statusPill.revalidate();
+        statusPill.repaint();
+    }
+
+    private String buildWebClientCacheKey(AgentSettings settings, WebUiAuthClient.SavedSession savedSession) {
         AgentSettings.State s = settings.getState();
-        String key = s.baseUrl + "|" + s.defaultModel + "|" + s.timeoutSeconds + "|" + apiKey.hashCode();
+        return "WEB|" + savedSession.portalUrl() + "|"
+                + savedSession.authenticatedAtMs() + "|"
+                + (s.defaultModel == null ? "" : s.defaultModel.trim()) + "|"
+                + s.timeoutSeconds + "|"
+                + savedSession.bearerToken().hashCode();
+    }
+
+    private LlmClient resolveActiveClient(AgentSettings settings, boolean allowInteractiveBrowserPrompt) {
+        AgentSettings.State s = settings.getState();
+        if (settings.isWebBrowserMode()) {
+            WebUiAuthClient.SavedSession saved = settings.getSavedWebSession();
+            if ((saved == null || !saved.hasAuthMaterial()) && allowInteractiveBrowserPrompt) {
+                onOpenWebLoginDialog();
+                saved = settings.getSavedWebSession();
+            }
+            if (saved == null || !saved.hasAuthMaterial()) {
+                return null;
+            }
+            String key = buildWebClientCacheKey(settings, saved);
+            if (cachedClient == null || !key.equals(cachedClientKey)) {
+                WebUiAuthClient.AuthSession restored = WebUiAuthClient.restoreSession(saved);
+                cachedClient = new WebUiLlmClient(restored, s.defaultModel, s.timeoutSeconds);
+                cachedClientKey = key;
+            }
+            return cachedClient;
+        }
+
+        String apiKey = settings.getApiKey();
+        if (apiKey.isEmpty()) {
+            return null;
+        }
+        String key = "API|" + s.baseUrl + "|" + s.defaultModel + "|" + s.timeoutSeconds + "|" + apiKey.hashCode();
         if (cachedClient == null || !key.equals(cachedClientKey)) {
             cachedClient = new OpenAiClient(s.baseUrl, s.defaultModel, apiKey, s.timeoutSeconds);
             cachedClientKey = key;
@@ -1105,8 +1447,9 @@ public final class AgentPanel extends JPanel implements Disposable {
         return cachedClient;
     }
 
-    private void populateDefaultModels() {
-        AgentSettings.State s = AgentSettings.getInstance().getState();
+    private void populateDefaultModels(boolean resetSelection) {
+        AgentSettings settings = AgentSettings.getInstance();
+        AgentSettings.State s = settings.getState();
         Set<String> items = new LinkedHashSet<>();
         if (s.defaultModel != null && !s.defaultModel.isBlank()) {
             items.add(s.defaultModel.trim());
@@ -1118,48 +1461,91 @@ public final class AgentPanel extends JPanel implements Disposable {
                 }
             }
         }
-        items.add("gpt-4o");
-        items.add("gpt-4o-mini");
+        if (!settings.isWebBrowserMode()) {
+            items.add("gpt-4o");
+            items.add("gpt-4o-mini");
+        }
 
-        String current = getSelectedModel();
+        String current = resetSelection ? "" : getSelectedModel();
         DefaultComboBoxModel<String> model = new DefaultComboBoxModel<>();
         for (String item : items) {
             model.addElement(item);
         }
         modelCombo.setModel(model);
-        String select = !current.isEmpty() ? current : (s.defaultModel != null ? s.defaultModel : "gpt-4o");
+        String select = !current.isEmpty() ? current
+                : (s.defaultModel != null && !s.defaultModel.isBlank() ? s.defaultModel : (items.isEmpty() ? "" : items.iterator().next()));
+        modelCombo.setSelectedItem(select);
+        modelCombo.getEditor().setItem(select);
+    }
+
+    private void applyDiscoveredModels(AgentSettings settings, List<String> discovered, boolean preferDiscoveredIfCurrentMissing) {
+        if (discovered == null || discovered.isEmpty()) {
+            return;
+        }
+        String current = getSelectedModel();
+        Set<String> all = new LinkedHashSet<>();
+        String defaultM = settings.getState().defaultModel;
+        if (defaultM != null && !defaultM.isBlank() && (!preferDiscoveredIfCurrentMissing || discovered.contains(defaultM.trim()))) {
+            all.add(defaultM.trim());
+        }
+        if (settings.getState().extraModels != null && !settings.getState().extraModels.isBlank()) {
+            for (String m : settings.getState().extraModels.split(",")) {
+                if (!m.trim().isEmpty()) {
+                    all.add(m.trim());
+                }
+            }
+        }
+        all.addAll(discovered);
+        DefaultComboBoxModel<String> comboModel = new DefaultComboBoxModel<>();
+        for (String m : all) {
+            comboModel.addElement(m);
+        }
+        modelCombo.setModel(comboModel);
+        String select;
+        if (!current.isEmpty() && (!preferDiscoveredIfCurrentMissing || all.contains(current))) {
+            select = current;
+        } else {
+            select = all.iterator().next();
+        }
         modelCombo.setSelectedItem(select);
         modelCombo.getEditor().setItem(select);
     }
 
     private void loadModelsAsync() {
         AgentSettings settings = AgentSettings.getInstance();
-        String apiKey = settings.getApiKey();
-        if (apiKey.isEmpty()) {
+        if (!settings.isConfigured()) {
+            updateAuthIndicators();
             return;
         }
+        long reqId = modelLoadSeq.incrementAndGet();
+        boolean requestedWebMode = settings.isWebBrowserMode();
         ApplicationManager.getApplication().executeOnPooledThread(() -> {
             try {
-                List<String> discovered = getOrCreateClient(settings, apiKey).listAvailableModels();
-                if (discovered.isEmpty()) {
+                LlmClient client = resolveActiveClient(settings, false);
+                if (client == null) {
                     return;
                 }
+                List<String> discovered = client.listAvailableModels();
                 SwingUtilities.invokeLater(() -> {
-                    String current = getSelectedModel();
-                    Set<String> all = new LinkedHashSet<>();
-                    String defaultM = settings.getState().defaultModel;
-                    if (defaultM != null && !defaultM.isBlank()) {
-                        all.add(defaultM.trim());
+                    if (modelLoadSeq.get() != reqId) {
+                        return;
                     }
-                    all.addAll(discovered);
-                    DefaultComboBoxModel<String> comboModel = new DefaultComboBoxModel<>();
-                    for (String m : all) {
-                        comboModel.addElement(m);
+                    if (requestedWebMode) {
+                        webSessionExpired = false;
                     }
-                    modelCombo.setModel(comboModel);
-                    String select = !current.isEmpty() ? current : all.iterator().next();
-                    modelCombo.setSelectedItem(select);
-                    modelCombo.getEditor().setItem(select);
+                    updateAuthIndicators();
+                    if (!discovered.isEmpty()) {
+                        applyDiscoveredModels(settings, discovered, true);
+                    }
+                });
+            } catch (WebUiAuthClient.AuthenticationException authEx) {
+                SwingUtilities.invokeLater(() -> {
+                    if (modelLoadSeq.get() != reqId) {
+                        return;
+                    }
+                    webSessionExpired = true;
+                    updateAuthIndicators();
+                    setStatusMessage("Session expired — click Sign In");
                 });
             } catch (Exception ignored) {
             }
@@ -1294,14 +1680,19 @@ public final class AgentPanel extends JPanel implements Disposable {
         card.add(title, BorderLayout.NORTH);
         card.add(body, BorderLayout.CENTER);
 
-        if (errorMessage != null && (errorMessage.contains("API key") || errorMessage.contains("401"))) {
+        String lowerErr = errorMessage == null ? "" : errorMessage.toLowerCase();
+        if (lowerErr.contains("api key") || lowerErr.contains("sign in") || lowerErr.contains("signed in")
+                || lowerErr.contains("401") || lowerErr.contains("unauthorized") || lowerErr.contains("session")) {
+            JButton signInBtn = new JButton("Sign In with Browser", AllIcons.General.User);
+            signInBtn.addActionListener(e -> onOpenWebLoginDialog());
             JButton openSettings = new JButton("Open Settings", AllIcons.General.Settings);
             openSettings.addActionListener(e -> {
                 ShowSettingsUtil.getInstance().showSettingsDialog(project, AgentConfigurable.class);
-                syncSettingsToUi();
+                onSettingsChanged();
             });
-            JPanel btnWrap = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
+            JPanel btnWrap = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
             btnWrap.setOpaque(false);
+            btnWrap.add(signInBtn);
             btnWrap.add(openSettings);
             card.add(btnWrap, BorderLayout.SOUTH);
         } else if (errorMessage != null && errorMessage.contains("SOVEREIGNTY_VIOLATION_RESTRICTED_CLOUD_FORBIDDEN")) {
@@ -1328,13 +1719,13 @@ public final class AgentPanel extends JPanel implements Disposable {
         modelCombo.getEditor().setItem(onPremModel);
 
         AgentSettings settings = AgentSettings.getInstance();
-        String apiKey = settings.getApiKey();
-        if (apiKey.isEmpty()) {
-            addErrorCard("API key is not configured yet.");
+        LlmClient client = resolveActiveClient(settings, false);
+        if (client == null) {
+            addErrorCard(settings.isWebBrowserMode()
+                    ? "You are not signed in yet. Click 'Sign In with Browser' to continue."
+                    : "API key is not configured yet.");
             return;
         }
-
-        OpenAiClient client = getOrCreateClient(settings, apiKey);
         addThoughtNote("Switched model to " + onPremModel + " (on-premises) and retrying...");
 
         long turnId = activeTurnId.incrementAndGet();
@@ -1521,7 +1912,57 @@ public final class AgentPanel extends JPanel implements Disposable {
         pane.setFont(getChatBodyFont(Font.PLAIN));
         pane.setText(MarkdownHtmlRenderer.renderMarkdown(markdown, buildMarkdownTheme()));
         pane.setCaretPosition(0);
+        pane.addHyperlinkListener(e -> {
+            String desc = e.getDescription();
+            if (desc == null || desc.isBlank()) {
+                return;
+            }
+            if (e.getEventType() == HyperlinkEvent.EventType.ENTERED) {
+                pane.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                if (desc.startsWith(MarkdownHtmlRenderer.NAV_SCHEME)) {
+                    String target = URLDecoder.decode(
+                            desc.substring(MarkdownHtmlRenderer.NAV_SCHEME.length()), StandardCharsets.UTF_8);
+                    pane.setToolTipText("Click to open " + target);
+                } else {
+                    pane.setToolTipText("Click to open " + desc);
+                }
+            } else if (e.getEventType() == HyperlinkEvent.EventType.EXITED) {
+                pane.setCursor(Cursor.getDefaultCursor());
+                pane.setToolTipText(null);
+            } else if (e.getEventType() == HyperlinkEvent.EventType.ACTIVATED) {
+                if (desc.startsWith(MarkdownHtmlRenderer.NAV_SCHEME)) {
+                    String rawRef = URLDecoder.decode(
+                            desc.substring(MarkdownHtmlRenderer.NAV_SCHEME.length()), StandardCharsets.UTF_8);
+                    navigateToCodeReference(rawRef, markdown);
+                } else if (desc.startsWith("http://") || desc.startsWith("https://")) {
+                    BrowserUtil.browse(desc);
+                }
+            }
+        });
         return pane;
+    }
+
+    private void navigateToCodeReference(String rawRef, String messageContextMarkdown) {
+        Set<String> openFiles = getOpenEditorRelativePaths();
+        List<String> filesSnapshot = cachedProjectFiles;
+        IdeCodeNavigator.navigateAsync(
+                project,
+                projectRoot,
+                rawRef,
+                filesSnapshot,
+                openFiles,
+                messageContextMarkdown,
+                openedLabel -> {
+                    if (!running.get()) {
+                        setStatusMessage("Opened " + openedLabel);
+                    }
+                },
+                () -> {
+                    if (!running.get()) {
+                        setStatusMessage("Could not locate '" + rawRef + "' in project");
+                    }
+                }
+        );
     }
 
     private MarkdownHtmlRenderer.Theme buildMarkdownTheme() {
@@ -1591,7 +2032,8 @@ public final class AgentPanel extends JPanel implements Disposable {
         approvalCommandArea.setFont(getMonoFont());
         approvalReasonLabel.setFont(getChatSmallFont());
         approvalAutoApproveCheckBox.setFont(getChatSmallFont());
-        statusLabel.setFont(getChatSmallFont());
+        modeBadgeLabel.setFont(getChatSmallFont().deriveFont(Font.BOLD));
+        statusLabel.setFont(getChatBodyFont(Font.BOLD).deriveFont((float) Math.max(11, chatFontSize - 1)));
 
         // Re-render current transcript with updated font size
         clearActiveToolCard();
@@ -1749,8 +2191,8 @@ public final class AgentPanel extends JPanel implements Disposable {
     }
 
     private static class RoundedPanel extends JPanel {
-        private final Color fillColor;
-        private final Color borderColor;
+        private Color fillColor;
+        private Color borderColor;
         private final int arc;
 
         RoundedPanel(BorderLayout layout, Color fillColor, Color borderColor, int arc) {
@@ -1759,6 +2201,12 @@ public final class AgentPanel extends JPanel implements Disposable {
             this.borderColor = borderColor;
             this.arc = arc;
             setOpaque(false);
+        }
+
+        void setColors(Color fillColor, Color borderColor) {
+            this.fillColor = fillColor;
+            this.borderColor = borderColor;
+            repaint();
         }
 
         @Override
@@ -1904,7 +2352,7 @@ public final class AgentPanel extends JPanel implements Disposable {
         public void onStatus(String status) {
             SwingUtilities.invokeLater(() -> {
                 if (!isStale()) {
-                    statusLabel.setText(status);
+                    setStatusMessage(status);
                 }
             });
         }
@@ -1991,6 +2439,10 @@ public final class AgentPanel extends JPanel implements Disposable {
         public void onError(String errorMessage) {
             SwingUtilities.invokeLater(() -> {
                 if (!isStale()) {
+                    if (errorMessage != null && errorMessage.contains("401") && AgentSettings.getInstance().isWebBrowserMode()) {
+                        webSessionExpired = true;
+                        updateAuthIndicators();
+                    }
                     addErrorCard(errorMessage);
                     recordAndPersist(ChatHistoryStore.ItemKind.ERROR, "Error", errorMessage, false);
                 }
@@ -2129,6 +2581,76 @@ public final class AgentPanel extends JPanel implements Disposable {
                     "Proposed (" + relativePath + ")"
             );
             DiffManager.getInstance().showDiff(project, req);
+        }
+    }
+
+    private static final class StatusDotIcon implements Icon {
+        private final Icon base;
+        private final Color dotColor;
+
+        private StatusDotIcon(Icon base, Color dotColor) {
+            this.base = base;
+            this.dotColor = dotColor;
+        }
+
+        @Override
+        public void paintIcon(Component c, Graphics g, int x, int y) {
+            base.paintIcon(c, g, x, y);
+            Graphics2D g2 = (Graphics2D) g.create();
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                int d = JBUI.scale(6);
+                int dx = x + getIconWidth() - d;
+                int dy = y + getIconHeight() - d;
+                g2.setColor(UIUtil.getPanelBackground());
+                g2.fillOval(dx - 1, dy - 1, d + 2, d + 2);
+                g2.setColor(dotColor);
+                g2.fillOval(dx, dy, d, d);
+            } finally {
+                g2.dispose();
+            }
+        }
+
+        @Override
+        public int getIconWidth() {
+            return base.getIconWidth();
+        }
+
+        @Override
+        public int getIconHeight() {
+            return base.getIconHeight();
+        }
+    }
+
+    private static final class CircleDotIcon implements Icon {
+        private final Color color;
+        private final int diameter;
+
+        private CircleDotIcon(Color color, int diameter) {
+            this.color = color;
+            this.diameter = JBUI.scale(diameter);
+        }
+
+        @Override
+        public void paintIcon(Component c, Graphics g, int x, int y) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setColor(color);
+                g2.fillOval(x, y, diameter, diameter);
+            } finally {
+                g2.dispose();
+            }
+        }
+
+        @Override
+        public int getIconWidth() {
+            return diameter;
+        }
+
+        @Override
+        public int getIconHeight() {
+            return diameter;
         }
     }
 }

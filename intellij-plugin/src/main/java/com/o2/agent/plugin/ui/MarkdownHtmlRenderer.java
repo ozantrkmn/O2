@@ -1,6 +1,8 @@
 package com.o2.agent.plugin.ui;
 
 import java.awt.Color;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -8,14 +10,19 @@ import java.util.regex.Pattern;
 
 /**
  * Converts Markdown chat responses into clean, high-contrast Swing-compatible HTML
- * with readable typography, styled inline code, and soft-wrapping fenced code blocks.
+ * with readable typography, styled inline code, clickable file/symbol links, and soft-wrapping fenced code blocks.
  */
 public final class MarkdownHtmlRenderer {
+
+    public static final String NAV_SCHEME = "o2nav:";
 
     private static final Pattern ORDERED_LIST = Pattern.compile("^\\s*\\d+\\.\\s+(.*)$");
     private static final Pattern UNORDERED_LIST = Pattern.compile("^\\s*[-*+]\\s+(.*)$");
     private static final Pattern HEADING = Pattern.compile("^(#{1,4})\\s+(.*)$");
     private static final Pattern HORIZONTAL_RULE = Pattern.compile("^\\s*([-*_])\\1{2,}\\s*$");
+    private static final Pattern MARKDOWN_LINK = Pattern.compile("\\[([^\\]]+)\\]\\(([^)\\s]+)\\)");
+    private static final Pattern BARE_FILE_LINE_REF = Pattern.compile(
+            "(?<![A-Za-z0-9_./\\\\:-])([A-Za-z0-9_./\\\\-]+\\.(?:java|kt|kts|xml|json|yml|yaml|md|properties|gradle|py|ts|tsx|js|jsx|html|css|sql|go|rs|cs|cpp|c|h|sh|ps1)(?::\\d+(?:-\\d+)?|#L\\d+(?:-L?\\d+)?))");
 
     public record Theme(
             String uiFontFamily,
@@ -265,7 +272,13 @@ public final class MarkdownHtmlRenderer {
                 sb.append(formatEmphasis(escapeHtml(text.substring(idx, tickStart))));
             }
             String code = text.substring(tickStart + 1, tickEnd);
-            sb.append("<code class=\"inline\">&nbsp;").append(escapeHtml(code)).append("&nbsp;</code>");
+            if (CodeReferenceNavigator.isNavigableCodeToken(code)) {
+                String href = NAV_SCHEME + URLEncoder.encode(code.trim(), StandardCharsets.UTF_8);
+                sb.append("<a class=\"code-link\" href=\"").append(href).append("\"><code class=\"inline\">&nbsp;")
+                        .append(escapeHtml(code)).append("&nbsp;</code></a>");
+            } else {
+                sb.append("<code class=\"inline\">&nbsp;").append(escapeHtml(code)).append("&nbsp;</code>");
+            }
             idx = tickEnd + 1;
         }
         return sb.toString();
@@ -279,9 +292,77 @@ public final class MarkdownHtmlRenderer {
         s = s.replaceAll("~~(.+?)~~", "<s>$1</s>");
         // Italic (*text*) - avoid matching mid-word asterisks
         s = s.replaceAll("(?<!\\*)\\*([^*\\s][^*]*?)\\*(?!\\*)", "<i>$1</i>");
-        // Markdown links [label](url) -> render label cleanly
-        s = s.replaceAll("\\[([^\\]]+)\\]\\((https?://[^)]+)\\)", "<u>$1</u>");
+        // Markdown links [label](url or file path)
+        s = replaceMarkdownLinks(s);
+        // Bare file:line references outside HTML tags/anchors
+        s = linkifyBareFileRefs(s);
         return s;
+    }
+
+    private static String replaceMarkdownLinks(String htmlFragment) {
+        Matcher m = MARKDOWN_LINK.matcher(htmlFragment);
+        StringBuilder sb = new StringBuilder();
+        while (m.find()) {
+            String label = m.group(1);
+            String target = m.group(2).replace("&amp;", "&");
+            String replacement;
+            if (target.startsWith("http://") || target.startsWith("https://")) {
+                replacement = "<a class=\"ext-link\" href=\"" + escapeHtml(target) + "\">" + label + "</a>";
+            } else {
+                String href = NAV_SCHEME + URLEncoder.encode(target, StandardCharsets.UTF_8);
+                replacement = "<a class=\"code-link\" href=\"" + href + "\">" + label + "</a>";
+            }
+            m.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static String linkifyBareFileRefs(String htmlFragment) {
+        // Split around existing HTML tags (and skip anything already inside an <a>...</a>)
+        StringBuilder out = new StringBuilder(htmlFragment.length() + 32);
+        int i = 0;
+        int len = htmlFragment.length();
+        boolean insideAnchor = false;
+        while (i < len) {
+            int tagStart = htmlFragment.indexOf('<', i);
+            int textEnd = tagStart >= 0 ? tagStart : len;
+            if (textEnd > i) {
+                String chunk = htmlFragment.substring(i, textEnd);
+                if (insideAnchor) {
+                    out.append(chunk);
+                } else {
+                    Matcher m = BARE_FILE_LINE_REF.matcher(chunk);
+                    StringBuilder chunkBuf = new StringBuilder();
+                    while (m.find()) {
+                        String ref = m.group(1);
+                        String href = NAV_SCHEME + URLEncoder.encode(ref, StandardCharsets.UTF_8);
+                        m.appendReplacement(chunkBuf, Matcher.quoteReplacement(
+                                "<a class=\"code-link\" href=\"" + href + "\">" + ref + "</a>"));
+                    }
+                    m.appendTail(chunkBuf);
+                    out.append(chunkBuf);
+                }
+            }
+            if (tagStart < 0) {
+                break;
+            }
+            int tagEnd = htmlFragment.indexOf('>', tagStart);
+            if (tagEnd < 0) {
+                out.append(htmlFragment.substring(tagStart));
+                break;
+            }
+            String tag = htmlFragment.substring(tagStart, tagEnd + 1);
+            String lowerTag = tag.toLowerCase();
+            if (lowerTag.startsWith("<a ")) {
+                insideAnchor = true;
+            } else if (lowerTag.startsWith("</a")) {
+                insideAnchor = false;
+            }
+            out.append(tag);
+            i = tagEnd + 1;
+        }
+        return out.toString();
     }
 
     private static String escapeCodeLine(String line) {
@@ -345,6 +426,8 @@ public final class MarkdownHtmlRenderer {
                 + "ul, ol { margin-top: 2px; margin-bottom: 7px; margin-left: 18px; padding-left: 0; }"
                 + "li { margin-bottom: 4px; }"
                 + "code.inline { font-family: " + monoFont + "; font-size: " + monoPx + "px; background-color: " + toHex(t.inlineCodeBgColor()) + "; color: " + toHex(t.inlineCodeFgColor()) + "; }"
+                + "a.code-link { color: " + toHex(t.inlineCodeFgColor()) + "; text-decoration: underline; }"
+                + "a.ext-link { color: " + toHex(t.accentColor()) + "; text-decoration: underline; }"
                 + ".code-block { background-color: " + toHex(t.codeBgColor()) + "; border: 1px solid " + toHex(t.codeBorderColor()) + "; margin-top: 5px; margin-bottom: 8px; padding: 7px 9px; }"
                 + ".code-lang { font-family: " + uiFont + "; font-size: " + Math.max(10, bodyPx - 3) + "px; font-weight: bold; color: " + toHex(t.mutedColor()) + "; margin-bottom: 4px; }"
                 + ".code-body { font-family: " + monoFont + "; font-size: " + monoPx + "px; color: " + toHex(t.textColor()) + "; }"
