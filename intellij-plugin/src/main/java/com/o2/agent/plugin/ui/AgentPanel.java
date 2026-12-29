@@ -60,27 +60,44 @@ import javax.swing.JList;
 import javax.swing.JPanel;
 import javax.swing.JPopupMenu;
 import javax.swing.JScrollBar;
+import javax.swing.JTextPane;
 import javax.swing.KeyStroke;
 import javax.swing.ListSelectionModel;
 import javax.swing.Scrollable;
 import javax.swing.ScrollPaneConstants;
+import javax.swing.SizeRequirements;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.border.CompoundBorder;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
-import javax.swing.event.HyperlinkEvent;
-import javax.swing.text.html.HTMLEditorKit;
+import javax.swing.text.BadLocationException;
+import javax.swing.text.BoxView;
+import javax.swing.text.ComponentView;
+import javax.swing.text.DefaultStyledDocument;
+import javax.swing.text.Element;
+import javax.swing.text.IconView;
+import javax.swing.text.LabelView;
+import javax.swing.text.ParagraphView;
+import javax.swing.text.SimpleAttributeSet;
+import javax.swing.text.StyleConstants;
+import javax.swing.text.StyledDocument;
+import javax.swing.text.StyledEditorKit;
+import javax.swing.text.View;
+import javax.swing.text.ViewFactory;
 import java.awt.BorderLayout;
 import java.awt.CardLayout;
 import java.awt.Color;
 import java.awt.Component;
+import java.awt.Container;
 import java.awt.Cursor;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
+import java.awt.Insets;
+import java.awt.Point;
 import java.awt.Rectangle;
 import java.awt.RenderingHints;
 import java.awt.Toolkit;
@@ -93,6 +110,7 @@ import java.awt.event.KeyAdapter;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.awt.geom.Rectangle2D;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -376,7 +394,9 @@ public final class AgentPanel extends JPanel implements Disposable {
         transcriptScroll.getViewport().addComponentListener(new ComponentAdapter() {
             @Override
             public void componentResized(ComponentEvent e) {
+                invalidateSubtree(transcriptPanel);
                 transcriptPanel.revalidate();
+                transcriptPanel.repaint();
             }
         });
 
@@ -1051,7 +1071,7 @@ public final class AgentPanel extends JPanel implements Disposable {
             btnRow.add(configureKeyBtn);
 
             card.add(senderLabel, BorderLayout.NORTH);
-            card.add(createMarkdownPane(msg, ASSISTANT_BG), BorderLayout.CENTER);
+            card.add(createNativeMessageBody(msg, ASSISTANT_BG), BorderLayout.CENTER);
             card.add(btnRow, BorderLayout.SOUTH);
             appendCard(card);
         } else {
@@ -1686,7 +1706,7 @@ public final class AgentPanel extends JPanel implements Disposable {
 
         Component body = isUser
                 ? createReadOnlyArea(text, bg, false)
-                : createMarkdownPane(text, bg);
+                : createNativeMessageBody(text, bg);
         card.add(header, BorderLayout.NORTH);
         card.add(body, BorderLayout.CENTER);
 
@@ -1996,46 +2016,447 @@ public final class AgentPanel extends JPanel implements Disposable {
         return area;
     }
 
-    private JEditorPane createMarkdownPane(String markdown, Color bg) {
-        JEditorPane pane = new JEditorPane();
-        pane.setContentType("text/html");
-        pane.setEditorKit(new HTMLEditorKit());
-        pane.putClientProperty(JEditorPane.HONOR_DISPLAY_PROPERTIES, Boolean.TRUE);
+    private static final String LINK_HREF_ATTR = "o2.link.href";
+
+    private int computeCardContentWidth() {
+        int viewportWidth = transcriptScroll != null && transcriptScroll.getViewport() != null
+                ? transcriptScroll.getViewport().getWidth()
+                : 0;
+        if (viewportWidth <= 0) {
+            viewportWidth = getWidth();
+        }
+        int available = viewportWidth - JBUI.scale(48);
+        return Math.max(JBUI.scale(140), available);
+    }
+
+    private static void invalidateSubtree(Component component) {
+        component.invalidate();
+        if (component instanceof Container container) {
+            for (Component child : container.getComponents()) {
+                invalidateSubtree(child);
+            }
+        }
+    }
+
+    /**
+     * Renders assistant responses as native, narrow-sidebar-friendly Swing components:
+     * crisp styled text panes for prose/lists/quotes, horizontally scrollable code cards with copy buttons,
+     * and stacked key-value row cards for tables.
+     */
+    private JPanel createNativeMessageBody(String rawText, Color bg) {
+        JPanel container = new JPanel() {
+            @Override
+            public Dimension getMinimumSize() {
+                Dimension min = super.getMinimumSize();
+                return new Dimension(0, min != null ? min.height : 0);
+            }
+        };
+        container.setLayout(new BoxLayout(container, BoxLayout.Y_AXIS));
+        container.setOpaque(false);
+
+        List<ChatContentBlocks.Block> blocks = ChatContentBlocks.parseBlocks(rawText);
+        if (blocks.isEmpty()) {
+            JTextPane pane = createStyledTextPane(bg, 0);
+            appendInlineSpans(pane.getStyledDocument(), ChatContentBlocks.parseInline(rawText),
+                    getChatBodyFont(Font.PLAIN), UIUtil.getLabelForeground(), false);
+            attachLinkHandler(pane, rawText);
+            container.add(pane);
+            return container;
+        }
+
+        for (int i = 0; i < blocks.size(); i++) {
+            if (i > 0) {
+                container.add(Box.createVerticalStrut(JBUI.scale(6)));
+            }
+            ChatContentBlocks.Block block = blocks.get(i);
+            Component comp = renderBlock(block, rawText, bg);
+            if (comp instanceof JComponent jc) {
+                jc.setAlignmentX(Component.LEFT_ALIGNMENT);
+            }
+            container.add(comp);
+        }
+        return container;
+    }
+
+    private Component renderBlock(ChatContentBlocks.Block block, String fullMessageContext, Color bg) {
+        if (block instanceof ChatContentBlocks.Heading h) {
+            JTextPane pane = createStyledTextPane(bg, 0);
+            float sizeDelta = h.level() == 1 ? 2f : (h.level() == 2 ? 1f : 0f);
+            Font headingFont = getChatBodyFont(Font.BOLD).deriveFont(getChatBodyFont(Font.BOLD).getSize2D() + sizeDelta);
+            appendInlineSpans(pane.getStyledDocument(), ChatContentBlocks.parseInline(h.text()),
+                    headingFont, UIUtil.getLabelForeground(), true);
+            attachLinkHandler(pane, fullMessageContext);
+            return pane;
+        }
+        if (block instanceof ChatContentBlocks.Paragraph p) {
+            JTextPane pane = createStyledTextPane(bg, 0);
+            appendInlineSpans(pane.getStyledDocument(), ChatContentBlocks.parseInline(p.text()),
+                    getChatBodyFont(Font.PLAIN), UIUtil.getLabelForeground(), false);
+            attachLinkHandler(pane, fullMessageContext);
+            return pane;
+        }
+        if (block instanceof ChatContentBlocks.BulletList list) {
+            JTextPane pane = createStyledTextPane(bg, 0);
+            StyledDocument doc = pane.getStyledDocument();
+            Font bodyFont = getChatBodyFont(Font.PLAIN);
+            Color fg = UIUtil.getLabelForeground();
+            SimpleAttributeSet paraAttr = new SimpleAttributeSet();
+            float indent = JBUI.scale(12);
+            StyleConstants.setLeftIndent(paraAttr, indent);
+            StyleConstants.setFirstLineIndent(paraAttr, -indent);
+            StyleConstants.setSpaceBelow(paraAttr, JBUI.scale(3));
+
+            for (int idx = 0; idx < list.items().size(); idx++) {
+                int startOffset = doc.getLength();
+                String prefix = list.ordered() ? (idx + 1) + ". " : "• ";
+                SimpleAttributeSet prefixAttr = baseTextAttrs(bodyFont, MUTED_TEXT, true);
+                try {
+                    doc.insertString(doc.getLength(), prefix, prefixAttr);
+                } catch (BadLocationException ignored) {
+                }
+                appendInlineSpans(doc, ChatContentBlocks.parseInline(list.items().get(idx)), bodyFont, fg, false);
+                if (idx < list.items().size() - 1) {
+                    try {
+                        doc.insertString(doc.getLength(), "\n", baseTextAttrs(bodyFont, fg, false));
+                    } catch (BadLocationException ignored) {
+                    }
+                }
+                doc.setParagraphAttributes(startOffset, Math.max(1, doc.getLength() - startOffset), paraAttr, false);
+            }
+            attachLinkHandler(pane, fullMessageContext);
+            return pane;
+        }
+        if (block instanceof ChatContentBlocks.Quote q) {
+            JPanel quoteWrap = new JPanel(new BorderLayout()) {
+                @Override
+                public Dimension getMinimumSize() {
+                    Dimension min = super.getMinimumSize();
+                    return new Dimension(0, min != null ? min.height : 0);
+                }
+
+                @Override
+                public Dimension getMaximumSize() {
+                    Dimension pref = getPreferredSize();
+                    return new Dimension(Integer.MAX_VALUE, pref.height);
+                }
+            };
+            quoteWrap.setOpaque(false);
+            quoteWrap.setBorder(new CompoundBorder(
+                    BorderFactory.createMatteBorder(0, JBUI.scale(3), 0, 0, ACCENT_BLUE),
+                    JBUI.Borders.empty(2, 8, 2, 0)
+            ));
+            JTextPane pane = createStyledTextPane(bg, JBUI.scale(14));
+            appendInlineSpans(pane.getStyledDocument(), ChatContentBlocks.parseInline(q.text()),
+                    getChatBodyFont(Font.PLAIN), MUTED_TEXT, false);
+            attachLinkHandler(pane, fullMessageContext);
+            quoteWrap.add(pane, BorderLayout.CENTER);
+            return quoteWrap;
+        }
+        if (block instanceof ChatContentBlocks.CodeBlock cb) {
+            return createNativeCodeCard(cb.language(), cb.code());
+        }
+        if (block instanceof ChatContentBlocks.Table table) {
+            return createNativeTableCards(table, fullMessageContext);
+        }
+        // Divider
+        JPanel rule = new JPanel();
+        rule.setBackground(CARD_BORDER);
+        rule.setPreferredSize(new Dimension(10, 1));
+        rule.setMaximumSize(new Dimension(Integer.MAX_VALUE, 1));
+        return rule;
+    }
+
+    private JPanel createNativeCodeCard(String language, String code) {
+        RoundedPanel card = new RoundedPanel(new BorderLayout(0, 0), CODE_BG, CODE_BORDER, 8);
+        card.setAlignmentX(Component.LEFT_ALIGNMENT);
+
+        JPanel top = new JPanel(new BorderLayout(6, 0));
+        top.setOpaque(false);
+        top.setBorder(new CompoundBorder(
+                BorderFactory.createMatteBorder(0, 0, 1, 0, CODE_BORDER),
+                JBUI.Borders.empty(3, 8)
+        ));
+        String langLabel = (language == null || language.isBlank()) ? "code" : language;
+        JBLabel lang = new JBLabel(langLabel);
+        lang.setFont(getChatSmallFont().deriveFont(Font.BOLD));
+        lang.setForeground(MUTED_TEXT);
+
+        JButton copyBtn = iconButton(AllIcons.Actions.Copy, "Copy code block");
+        copyBtn.addActionListener(e -> {
+            Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(code), null);
+            copyBtn.setIcon(AllIcons.Actions.Checked);
+            copyBtn.setToolTipText("Copied!");
+            Timer t = new Timer(1500, evt -> {
+                copyBtn.setIcon(AllIcons.Actions.Copy);
+                copyBtn.setToolTipText("Copy code block");
+            });
+            t.setRepeats(false);
+            t.start();
+        });
+
+        top.add(lang, BorderLayout.WEST);
+        top.add(copyBtn, BorderLayout.EAST);
+
+        JBTextArea codeArea = new JBTextArea(code);
+        codeArea.setEditable(false);
+        codeArea.setLineWrap(false);
+        codeArea.setFont(getMonoFont());
+        codeArea.setBackground(CODE_BG);
+        codeArea.setForeground(UIUtil.getLabelForeground());
+        codeArea.setBorder(JBUI.Borders.empty(6, 8));
+
+        int lineCount = Math.max(1, code.split("\n", -1).length);
+        int visibleLines = Math.min(14, lineCount);
+        int lineHeight = codeArea.getFontMetrics(codeArea.getFont()).getHeight();
+        int prefH = visibleLines * lineHeight + JBUI.scale(18);
+
+        JBScrollPane scroll = new JBScrollPane(
+                codeArea,
+                lineCount > 14 ? ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED : ScrollPaneConstants.VERTICAL_SCROLLBAR_NEVER,
+                ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED
+        );
+        scroll.setBorder(JBUI.Borders.empty());
+        scroll.setBackground(CODE_BG);
+        scroll.getViewport().setBackground(CODE_BG);
+        scroll.setPreferredSize(new Dimension(JBUI.scale(120), prefH));
+        scroll.setMaximumSize(new Dimension(Integer.MAX_VALUE, prefH + JBUI.scale(16)));
+
+        card.add(top, BorderLayout.NORTH);
+        card.add(scroll, BorderLayout.CENTER);
+        return card;
+    }
+
+    private JPanel createNativeTableCards(ChatContentBlocks.Table table, String fullMessageContext) {
+        JPanel stack = new JPanel();
+        stack.setLayout(new BoxLayout(stack, BoxLayout.Y_AXIS));
+        stack.setOpaque(false);
+
+        List<String> headers = table.headers();
+        List<List<String>> rows = table.rows();
+        if (rows.isEmpty()) {
+            JTextPane pane = createStyledTextPane(ASSISTANT_BG, 0);
+            appendInlineSpans(pane.getStyledDocument(),
+                    ChatContentBlocks.parseInline(String.join(" · ", headers)),
+                    getChatSmallFont().deriveFont(Font.BOLD), MUTED_TEXT, true);
+            attachLinkHandler(pane, fullMessageContext);
+            stack.add(pane);
+            return stack;
+        }
+
+        for (int r = 0; r < rows.size(); r++) {
+            if (r > 0) {
+                stack.add(Box.createVerticalStrut(JBUI.scale(4)));
+            }
+            RoundedPanel rowCard = new RoundedPanel(new BorderLayout(), TOOL_BG, CARD_BORDER, 6);
+            rowCard.setBorder(JBUI.Borders.empty(6, 8));
+            rowCard.setAlignmentX(Component.LEFT_ALIGNMENT);
+
+            JTextPane rowPane = createStyledTextPane(TOOL_BG, JBUI.scale(18));
+            StyledDocument doc = rowPane.getStyledDocument();
+            List<String> cells = rows.get(r);
+            int cols = Math.max(headers.size(), cells.size());
+            Font smallBold = getChatSmallFont().deriveFont(Font.BOLD);
+            Font bodyFont = getChatBodyFont(Font.PLAIN);
+            Color fg = UIUtil.getLabelForeground();
+
+            boolean firstLine = true;
+            for (int c = 0; c < cols; c++) {
+                String header = c < headers.size() ? headers.get(c) : "";
+                String val = c < cells.size() ? cells.get(c) : "";
+                if (header.isEmpty() && val.isEmpty()) {
+                    continue;
+                }
+                if (!firstLine) {
+                    try {
+                        doc.insertString(doc.getLength(), "\n", baseTextAttrs(bodyFont, fg, false));
+                    } catch (BadLocationException ignored) {
+                    }
+                }
+                firstLine = false;
+                if (!header.isEmpty()) {
+                    try {
+                        doc.insertString(doc.getLength(), header + ": ", baseTextAttrs(smallBold, MUTED_TEXT, true));
+                    } catch (BadLocationException ignored) {
+                    }
+                }
+                appendInlineSpans(doc, ChatContentBlocks.parseInline(val), bodyFont, fg, false);
+            }
+            attachLinkHandler(rowPane, fullMessageContext);
+            rowCard.add(rowPane, BorderLayout.CENTER);
+            stack.add(rowCard);
+        }
+        return stack;
+    }
+
+    private JTextPane createStyledTextPane(Color bg, int extraHorizontalInset) {
+        JTextPane pane = new JTextPane() {
+            @Override
+            public boolean getScrollableTracksViewportWidth() {
+                return true;
+            }
+
+            @Override
+            public Dimension getMinimumSize() {
+                Dimension min = super.getMinimumSize();
+                return new Dimension(0, min != null ? min.height : 0);
+            }
+
+            @Override
+            public Dimension getMaximumSize() {
+                Dimension pref = getPreferredSize();
+                return new Dimension(Integer.MAX_VALUE, pref.height);
+            }
+
+            @Override
+            public Dimension getPreferredSize() {
+                int targetWidth = Math.max(JBUI.scale(100), computeCardContentWidth() - extraHorizontalInset);
+                if (getParent() != null && getParent().getWidth() > JBUI.scale(80)) {
+                    Insets parentInsets = getParent().getInsets();
+                    int parentAvail = getParent().getWidth() - parentInsets.left - parentInsets.right;
+                    if (parentAvail > JBUI.scale(80)) {
+                        targetWidth = parentAvail;
+                    }
+                }
+                Insets insets = getInsets();
+                int innerWidth = Math.max(JBUI.scale(80), targetWidth - insets.left - insets.right);
+                View rootView = getUI().getRootView(this);
+                if (rootView != null) {
+                    rootView.setSize(innerWidth, Float.MAX_VALUE);
+                    int height = (int) Math.ceil(rootView.getPreferredSpan(View.Y_AXIS))
+                            + insets.top + insets.bottom + JBUI.scale(2);
+                    return new Dimension(targetWidth, Math.max(height, JBUI.scale(16)));
+                }
+                Dimension d = super.getPreferredSize();
+                return new Dimension(targetWidth, d.height);
+            }
+        };
+        pane.setEditorKit(new WrappingStyledEditorKit());
+        pane.setDocument(new DefaultStyledDocument());
         pane.setEditable(false);
         pane.setOpaque(false);
         pane.setBackground(bg);
         pane.setBorder(JBUI.Borders.empty());
         pane.setFont(getChatBodyFont(Font.PLAIN));
-        pane.setText(MarkdownHtmlRenderer.renderMarkdown(markdown, buildMarkdownTheme()));
-        pane.setCaretPosition(0);
-        pane.addHyperlinkListener(e -> {
-            String desc = e.getDescription();
-            if (desc == null || desc.isBlank()) {
-                return;
+        pane.setForeground(UIUtil.getLabelForeground());
+        pane.setAlignmentX(Component.LEFT_ALIGNMENT);
+        return pane;
+    }
+
+    private SimpleAttributeSet baseTextAttrs(Font font, Color fg, boolean bold) {
+        SimpleAttributeSet attr = new SimpleAttributeSet();
+        StyleConstants.setFontFamily(attr, font.getFamily());
+        StyleConstants.setFontSize(attr, font.getSize());
+        StyleConstants.setBold(attr, bold || font.isBold());
+        StyleConstants.setForeground(attr, fg);
+        return attr;
+    }
+
+    private void appendInlineSpans(
+            StyledDocument doc,
+            List<ChatContentBlocks.InlineSpan> spans,
+            Font baseFont,
+            Color baseFg,
+            boolean forceBold) {
+        Font mono = getMonoFont();
+        for (ChatContentBlocks.InlineSpan span : spans) {
+            SimpleAttributeSet attr = new SimpleAttributeSet();
+            if (span.code()) {
+                StyleConstants.setFontFamily(attr, mono.getFamily());
+                StyleConstants.setFontSize(attr, mono.getSize());
+                StyleConstants.setBackground(attr, INLINE_CODE_BG);
+                StyleConstants.setForeground(attr, INLINE_CODE_FG);
+            } else {
+                StyleConstants.setFontFamily(attr, baseFont.getFamily());
+                StyleConstants.setFontSize(attr, baseFont.getSize());
+                StyleConstants.setForeground(attr, baseFg);
             }
-            if (e.getEventType() == HyperlinkEvent.EventType.ENTERED) {
-                pane.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-                if (desc.startsWith(MarkdownHtmlRenderer.NAV_SCHEME)) {
-                    String target = URLDecoder.decode(
-                            desc.substring(MarkdownHtmlRenderer.NAV_SCHEME.length()), StandardCharsets.UTF_8);
-                    pane.setToolTipText("Click to open " + target);
-                } else {
-                    pane.setToolTipText("Click to open " + desc);
+            StyleConstants.setBold(attr, forceBold || span.bold() || baseFont.isBold());
+            StyleConstants.setItalic(attr, span.italic());
+            StyleConstants.setStrikeThrough(attr, span.strike());
+
+            String displayText = span.code() ? (" " + span.text() + " ") : span.text();
+            if (span.linkHref() != null && !span.linkHref().isBlank()) {
+                attr.addAttribute(LINK_HREF_ATTR, span.linkHref());
+                StyleConstants.setUnderline(attr, true);
+                if (!span.code()) {
+                    StyleConstants.setForeground(attr, USER_ACCENT);
                 }
-            } else if (e.getEventType() == HyperlinkEvent.EventType.EXITED) {
+            }
+            try {
+                doc.insertString(doc.getLength(), displayText, attr);
+            } catch (BadLocationException ignored) {
+            }
+        }
+    }
+
+    private void attachLinkHandler(JTextPane pane, String messageContext) {
+        MouseAdapter handler = new MouseAdapter() {
+            @Override
+            public void mouseMoved(MouseEvent e) {
+                String href = findLinkAtPoint(pane, e.getPoint());
+                if (href != null) {
+                    pane.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                    if (href.startsWith(MarkdownHtmlRenderer.NAV_SCHEME)) {
+                        String target = URLDecoder.decode(
+                                href.substring(MarkdownHtmlRenderer.NAV_SCHEME.length()), StandardCharsets.UTF_8);
+                        pane.setToolTipText("Click to open " + target);
+                    } else {
+                        pane.setToolTipText("Click to open " + href);
+                    }
+                } else {
+                    pane.setCursor(Cursor.getDefaultCursor());
+                    pane.setToolTipText(null);
+                }
+            }
+
+            @Override
+            public void mouseExited(MouseEvent e) {
                 pane.setCursor(Cursor.getDefaultCursor());
                 pane.setToolTipText(null);
-            } else if (e.getEventType() == HyperlinkEvent.EventType.ACTIVATED) {
-                if (desc.startsWith(MarkdownHtmlRenderer.NAV_SCHEME)) {
+            }
+
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                if (e.getButton() != MouseEvent.BUTTON1) {
+                    return;
+                }
+                String href = findLinkAtPoint(pane, e.getPoint());
+                if (href == null) {
+                    return;
+                }
+                if (href.startsWith(MarkdownHtmlRenderer.NAV_SCHEME)) {
                     String rawRef = URLDecoder.decode(
-                            desc.substring(MarkdownHtmlRenderer.NAV_SCHEME.length()), StandardCharsets.UTF_8);
-                    navigateToCodeReference(rawRef, markdown);
-                } else if (desc.startsWith("http://") || desc.startsWith("https://")) {
-                    BrowserUtil.browse(desc);
+                            href.substring(MarkdownHtmlRenderer.NAV_SCHEME.length()), StandardCharsets.UTF_8);
+                    navigateToCodeReference(rawRef, messageContext);
+                } else if (href.startsWith("http://") || href.startsWith("https://")) {
+                    BrowserUtil.browse(href);
                 }
             }
-        });
-        return pane;
+        };
+        pane.addMouseListener(handler);
+        pane.addMouseMotionListener(handler);
+    }
+
+    private static String findLinkAtPoint(JTextPane pane, Point pt) {
+        StyledDocument doc = pane.getStyledDocument();
+        if (doc.getLength() == 0) {
+            return null;
+        }
+        int pos = pane.viewToModel2D(pt);
+        if (pos < 0 || pos >= doc.getLength()) {
+            return null;
+        }
+        try {
+            Rectangle2D r = pane.modelToView2D(pos);
+            if (r == null || pt.y < r.getY() - 2 || pt.y > r.getY() + r.getHeight() + 2
+                    || pt.x < r.getX() - 4 || pt.x > r.getX() + Math.max(18, r.getWidth() + 10)) {
+                return null;
+            }
+        } catch (BadLocationException ignored) {
+            return null;
+        }
+        Object attr = doc.getCharacterElement(pos).getAttributes().getAttribute(LINK_HREF_ATTR);
+        return attr instanceof String s && !s.isBlank() ? s : null;
     }
 
     private void navigateToCodeReference(String rawRef, String messageContextMarkdown) {
@@ -2303,6 +2724,12 @@ public final class AgentPanel extends JPanel implements Disposable {
             this.fillColor = fillColor;
             this.borderColor = borderColor;
             repaint();
+        }
+
+        @Override
+        public Dimension getMinimumSize() {
+            Dimension min = super.getMinimumSize();
+            return new Dimension(0, min != null ? min.height : 0);
         }
 
         @Override
@@ -2748,6 +3175,49 @@ public final class AgentPanel extends JPanel implements Disposable {
         @Override
         public int getIconHeight() {
             return diameter;
+        }
+    }
+
+    /**
+     * Native StyledEditorKit subclass that wraps long unbroken tokens (file paths, URLs, long symbols)
+     * cleanly at any narrow sidebar width without HTML 3.2 rendering quirks.
+     */
+    private static final class WrappingStyledEditorKit extends StyledEditorKit {
+        private final ViewFactory factory = new ViewFactory() {
+            @Override
+            public View create(Element elem) {
+                String kind = elem.getName();
+                if (kind != null) {
+                    return switch (kind) {
+                        case javax.swing.text.AbstractDocument.ContentElementName -> new LabelView(elem) {
+                            @Override
+                            public float getMinimumSpan(int axis) {
+                                return axis == View.X_AXIS ? 0f : super.getMinimumSpan(axis);
+                            }
+                        };
+                        case javax.swing.text.AbstractDocument.ParagraphElementName -> new ParagraphView(elem) {
+                            @Override
+                            protected SizeRequirements calculateMinorAxisRequirements(int axis, SizeRequirements r) {
+                                SizeRequirements req = super.calculateMinorAxisRequirements(axis, r);
+                                if (axis == View.X_AXIS) {
+                                    req.minimum = 0;
+                                }
+                                return req;
+                            }
+                        };
+                        case javax.swing.text.AbstractDocument.SectionElementName -> new BoxView(elem, View.Y_AXIS);
+                        case StyleConstants.ComponentElementName -> new ComponentView(elem);
+                        case StyleConstants.IconElementName -> new IconView(elem);
+                        default -> new LabelView(elem);
+                    };
+                }
+                return new LabelView(elem);
+            }
+        };
+
+        @Override
+        public ViewFactory getViewFactory() {
+            return factory;
         }
     }
 }

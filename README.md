@@ -66,11 +66,12 @@ O2/
         │   │   │   ├── WebUiLlmClient.java           # Browser-authenticated LLM client with 401 recovery
         │   │   │   └── WorkspaceFileService.java     # Symlink-safe file search, read & fuzzy edit
         │   │   └── ui/
-        │   │       ├── AgentPanel.java               # Sidebar chat, approvals, status pill & history
+        │   │       ├── AgentPanel.java               # Sidebar chat, native block UI, approvals & history
         │   │       ├── AgentToolWindowFactory.java   # Tool window factory
+        │   │       ├── ChatContentBlocks.java        # Structured block & inline span parser for narrow sidebars
         │   │       ├── CodeReferenceNavigator.java   # Code/file/symbol reference parser & fallback
         │   │       ├── IdeCodeNavigator.java         # Native IntelliJ PSI symbol/class/file navigator
-        │   │       ├── MarkdownHtmlRenderer.java     # Markdown-to-HTML renderer with clickable links
+        │   │       ├── MarkdownHtmlRenderer.java     # Legacy HTML Markdown helper
         │   │       └── WebUiLoginDialog.java         # Embedded JCEF Chromium SSO login dialog
         │   └── resources/
         │       ├── META-INF/plugin.xml               # Plugin descriptor
