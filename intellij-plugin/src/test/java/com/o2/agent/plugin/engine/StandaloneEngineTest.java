@@ -448,6 +448,21 @@ class StandaloneEngineTest {
         assertFalse(linuxPrompt.contains("Windows cmd.exe"));
     }
 
+    @Test
+    void thinkingStatusUsesTeammatePhrasesWithoutConsecutiveRepeats() {
+        String first = StandaloneCodingAgent.nextThinkingStatus(1);
+        String second = StandaloneCodingAgent.nextThinkingStatus(2);
+        assertTrue(first.endsWith("..."));
+        assertTrue(second.endsWith(" (step 2)..."));
+        assertTrue(first.contains("Umit") || first.contains("Resat") || first.contains("Mahocan"),
+                "Expected teammate name in status: " + first);
+        assertTrue(second.contains("Umit") || second.contains("Resat") || second.contains("Mahocan"),
+                "Expected teammate name in status: " + second);
+        String firstBase = first.substring(0, first.length() - 3);
+        String secondBase = second.substring(0, second.indexOf(" (step 2)..."));
+        assertNotEquals(firstBase, secondBase);
+    }
+
     private static LlmClient.LlmResponse textResp(String content) {
         JsonObject msg = new JsonObject();
         msg.addProperty("role", "assistant");
