@@ -338,7 +338,7 @@ class StandaloneEngineTest {
         Queue<LlmClient.LlmResponse> scripted = new ArrayDeque<>();
         scripted.add(textResp(
                 "Running the second-pass scan for quoted interpolation.\n"
-                        + "[Tool Call: run_command({\"command\":\"echo scan-ok (pass 2) [done]\"})]"));
+                        + "[Tool Call: run_command({\"command\":\"echo \\\"scan-ok (pass 2) [done]\\\"\"})]"));
         scripted.add(textResp("Scan finished successfully."));
 
         LlmClient stub = new LlmClient() {
@@ -382,7 +382,7 @@ class StandaloneEngineTest {
         agent.runTurn(stub, "gpt-4o", "run scan", List.of(), cb);
 
         assertEquals(List.of("Running the second-pass scan for quoted interpolation."), thoughts);
-        assertEquals(List.of("echo scan-ok (pass 2) [done]"), approvedCommands);
+        assertEquals(List.of("echo \"scan-ok (pass 2) [done]\""), approvedCommands);
         assertEquals(1, started.size());
         assertTrue(started.get(0).startsWith("run_command:"));
         assertTrue(streamedOutput.toString().contains("scan-ok"), "Should stream command stdout live");
