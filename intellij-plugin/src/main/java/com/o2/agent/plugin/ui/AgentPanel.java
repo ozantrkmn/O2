@@ -46,6 +46,7 @@ import com.intellij.util.ui.JBUI;
 import com.intellij.util.ui.UIUtil;
 import org.jetbrains.annotations.NotNull;
 
+import javax.swing.AbstractAction;
 import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
@@ -53,11 +54,13 @@ import javax.swing.DefaultComboBoxModel;
 import javax.swing.DefaultListModel;
 import javax.swing.Icon;
 import javax.swing.JButton;
+import javax.swing.JComponent;
 import javax.swing.JEditorPane;
 import javax.swing.JList;
 import javax.swing.JPanel;
 import javax.swing.JPopupMenu;
 import javax.swing.JScrollBar;
+import javax.swing.KeyStroke;
 import javax.swing.ListSelectionModel;
 import javax.swing.Scrollable;
 import javax.swing.ScrollPaneConstants;
@@ -82,8 +85,10 @@ import java.awt.Rectangle;
 import java.awt.RenderingHints;
 import java.awt.Toolkit;
 import java.awt.datatransfer.StringSelection;
+import java.awt.event.ActionEvent;
 import java.awt.event.ComponentAdapter;
 import java.awt.event.ComponentEvent;
+import java.awt.event.InputEvent;
 import java.awt.event.KeyAdapter;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
@@ -101,8 +106,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 /**
  * Exclusive standalone sidebar panel for O2.
@@ -204,6 +212,7 @@ public final class AgentPanel extends JPanel implements Disposable {
     private final AtomicLong modelLoadSeq = new AtomicLong(0L);
     private volatile boolean webSessionExpired = false;
     private String lastAuthFingerprint = "";
+    private final Timer sessionKeepAliveTimer;
     private volatile CompletableFuture<Boolean> pendingApproval;
     private volatile ApprovalKind pendingApprovalKind = ApprovalKind.NONE;
     private volatile Runnable currentDiffAction;
@@ -613,6 +622,15 @@ public final class AgentPanel extends JPanel implements Disposable {
                 }
             }
         });
+        inputArea.getInputMap(JComponent.WHEN_FOCUSED).put(
+                KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, InputEvent.SHIFT_DOWN_MASK),
+                "o2-insert-newline");
+        inputArea.getActionMap().put("o2-insert-newline", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                inputArea.replaceSelection("\n");
+            }
+        });
         inputScroll = new JBScrollPane(inputArea);
         inputScroll.setPreferredSize(new Dimension(200, 74));
 
@@ -751,6 +769,11 @@ public final class AgentPanel extends JPanel implements Disposable {
         initializeInitialChat();
         loadModelsAsync();
         refreshProjectFilesAsync(false);
+
+        // Background keep-alive every 10 minutes to prevent Web Browser idle session timeouts
+        sessionKeepAliveTimer = new Timer(10 * 60 * 1000, e -> runBackgroundSessionKeepAlive());
+        sessionKeepAliveTimer.setRepeats(true);
+        sessionKeepAliveTimer.start();
     }
 
     private void initializeInitialChat() {
@@ -1067,9 +1090,9 @@ public final class AgentPanel extends JPanel implements Disposable {
         }
         webSessionExpired = false;
         WebUiAuthClient.SavedSession saved = settings.getSavedWebSession();
-        WebUiLlmClient authedClient = dialog.getAuthenticatedClient();
-        if (authedClient != null && saved != null) {
-            cachedClient = authedClient;
+        WebUiAuthClient.AuthSession authedSession = dialog.getAuthenticatedSession();
+        if (authedSession != null && saved != null) {
+            cachedClient = createManagedWebClient(settings, authedSession);
             cachedClientKey = buildWebClientCacheKey(settings, saved);
         }
         lastAuthFingerprint = computeAuthFingerprint(settings);
@@ -1415,6 +1438,79 @@ public final class AgentPanel extends JPanel implements Disposable {
                 + savedSession.bearerToken().hashCode();
     }
 
+    private WebUiLlmClient createManagedWebClient(AgentSettings settings, WebUiAuthClient.AuthSession authSession) {
+        AgentSettings.State s = settings.getState();
+        return new WebUiLlmClient(
+                authSession,
+                s.defaultModel,
+                s.timeoutSeconds,
+                saved -> AgentSettings.getInstance().updateSavedWebSessionSilently(saved),
+                this::promptInteractiveSessionRefresh);
+    }
+
+    private WebUiAuthClient.AuthSession promptInteractiveSessionRefresh(String portalUrl, BooleanSupplier isCancelled) {
+        if (isCancelled != null && isCancelled.getAsBoolean()) {
+            return null;
+        }
+        CompletableFuture<WebUiAuthClient.AuthSession> future = new CompletableFuture<>();
+        SwingUtilities.invokeLater(() -> {
+            if (isCancelled != null && isCancelled.getAsBoolean()) {
+                future.complete(null);
+                return;
+            }
+            webSessionExpired = true;
+            updateAuthIndicators();
+            setStatusMessage("Session expired — sign in to continue...");
+            WebUiLoginDialog dialog = new WebUiLoginDialog(
+                    project,
+                    portalUrl,
+                    false,
+                    "Session Expired — Sign In to Continue");
+            if (dialog.showAndGet() && dialog.getAuthenticatedSession() != null) {
+                webSessionExpired = false;
+                AgentSettings settings = AgentSettings.getInstance();
+                lastAuthFingerprint = computeAuthFingerprint(settings);
+                updateAuthIndicators();
+                setStatusMessage("Session refreshed — resuming...");
+                future.complete(dialog.getAuthenticatedSession());
+            } else {
+                future.complete(null);
+            }
+        });
+
+        while (true) {
+            if (isCancelled != null && isCancelled.getAsBoolean()) {
+                return null;
+            }
+            try {
+                return future.get(150, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException ignored) {
+            } catch (Exception e) {
+                return null;
+            }
+        }
+    }
+
+    private void runBackgroundSessionKeepAlive() {
+        AgentSettings settings = AgentSettings.getInstance();
+        if (!settings.isWebBrowserMode() || running.get() || !settings.hasSavedWebSession()) {
+            return;
+        }
+        ApplicationManager.getApplication().executeOnPooledThread(() -> {
+            LlmClient client = resolveActiveClient(settings, false);
+            if (client instanceof WebUiLlmClient webClient) {
+                boolean alive = webClient.keepAliveAndSilentRefresh();
+                SwingUtilities.invokeLater(() -> {
+                    webSessionExpired = !alive;
+                    updateAuthIndicators();
+                    if (!alive && !running.get()) {
+                        setStatusMessage("Session expired — click Sign In");
+                    }
+                });
+            }
+        });
+    }
+
     private LlmClient resolveActiveClient(AgentSettings settings, boolean allowInteractiveBrowserPrompt) {
         AgentSettings.State s = settings.getState();
         if (settings.isWebBrowserMode()) {
@@ -1429,7 +1525,7 @@ public final class AgentPanel extends JPanel implements Disposable {
             String key = buildWebClientCacheKey(settings, saved);
             if (cachedClient == null || !key.equals(cachedClientKey)) {
                 WebUiAuthClient.AuthSession restored = WebUiAuthClient.restoreSession(saved);
-                cachedClient = new WebUiLlmClient(restored, s.defaultModel, s.timeoutSeconds);
+                cachedClient = createManagedWebClient(settings, restored);
                 cachedClientKey = key;
             }
             return cachedClient;
@@ -2327,6 +2423,7 @@ public final class AgentPanel extends JPanel implements Disposable {
 
     @Override
     public void dispose() {
+        sessionKeepAliveTimer.stop();
         activeTurnId.incrementAndGet();
         cancelled.set(true);
         clearActiveToolCard();

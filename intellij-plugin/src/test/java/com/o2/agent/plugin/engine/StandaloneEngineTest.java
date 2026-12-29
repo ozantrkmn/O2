@@ -181,13 +181,13 @@ class StandaloneEngineTest {
 
     @Test
     void rankFileSuggestionsPrioritizesOpenFilesAndFuzzyMatches(@TempDir Path tempDir) throws Exception {
-        Path f1 = tempDir.resolve("xm.dal/src/main/java/ActionBoardingCard.java");
-        Path f2 = tempDir.resolve("xm.web/src/main/java/BoardingController.java");
+        Path f1 = tempDir.resolve("app-data/src/main/java/ActionOrderCard.java");
+        Path f2 = tempDir.resolve("app-web/src/main/java/OrderController.java");
         Path f3 = tempDir.resolve("pom.xml");
         Files.createDirectories(f1.getParent());
         Files.createDirectories(f2.getParent());
-        Files.writeString(f1, "class ActionBoardingCard {}", StandardCharsets.UTF_8);
-        Files.writeString(f2, "class BoardingController {}", StandardCharsets.UTF_8);
+        Files.writeString(f1, "class ActionOrderCard {}", StandardCharsets.UTF_8);
+        Files.writeString(f2, "class OrderController {}", StandardCharsets.UTF_8);
         Files.writeString(f3, "<project/>", StandardCharsets.UTF_8);
 
         WorkspaceFileService fs = new WorkspaceFileService();
@@ -196,15 +196,15 @@ class StandaloneEngineTest {
 
         // Empty query puts open editor file first
         List<String> emptyQuery = WorkspaceFileService.rankFileSuggestions(
-                all, java.util.Set.of("xm.web/src/main/java/BoardingController.java"), "", 10);
-        assertEquals("xm.web/src/main/java/BoardingController.java", emptyQuery.get(0));
+                all, java.util.Set.of("app-web/src/main/java/OrderController.java"), "", 10);
+        assertEquals("app-web/src/main/java/OrderController.java", emptyQuery.get(0));
 
-        // Prefix/fuzzy query finds ActionBoardingCard first
-        List<String> fuzzy = WorkspaceFileService.rankFileSuggestions(all, java.util.Set.of(), "abc", 10);
-        assertTrue(fuzzy.contains("xm.dal/src/main/java/ActionBoardingCard.java"));
+        // Prefix/fuzzy query finds ActionOrderCard first
+        List<String> fuzzy = WorkspaceFileService.rankFileSuggestions(all, java.util.Set.of(), "aoc", 10);
+        assertTrue(fuzzy.contains("app-data/src/main/java/ActionOrderCard.java"));
 
-        List<String> exactPrefix = WorkspaceFileService.rankFileSuggestions(all, java.util.Set.of(), "ActionB", 10);
-        assertEquals("xm.dal/src/main/java/ActionBoardingCard.java", exactPrefix.get(0));
+        List<String> exactPrefix = WorkspaceFileService.rankFileSuggestions(all, java.util.Set.of(), "ActionO", 10);
+        assertEquals("app-data/src/main/java/ActionOrderCard.java", exactPrefix.get(0));
     }
 
     @Test
@@ -394,7 +394,7 @@ class StandaloneEngineTest {
         String text = """
                 Checking workspace and running PowerShell.
                 [Tool Call: list_files({"path":"."})]
-                [Tool Call: run_command({"command":"powershell -NoProfile -ExecutionPolicy Bypass -File temp\\\\scan_dao2.ps1"})]
+                [Tool Call: run_command({"command":"powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\\\check_build.ps1"})]
                 """;
         StandaloneCodingAgent.BracketedToolCalls parsed = StandaloneCodingAgent.parseBracketedToolCalls(text);
         assertNotNull(parsed);
@@ -403,7 +403,7 @@ class StandaloneEngineTest {
         assertEquals("list_files", parsed.calls().get(0).name());
         assertEquals(".", parsed.calls().get(0).args().get("path").getAsString());
         assertEquals("run_command", parsed.calls().get(1).name());
-        assertEquals("powershell -NoProfile -ExecutionPolicy Bypass -File temp\\scan_dao2.ps1",
+        assertEquals("powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\check_build.ps1",
                 parsed.calls().get(1).args().get("command").getAsString());
     }
 

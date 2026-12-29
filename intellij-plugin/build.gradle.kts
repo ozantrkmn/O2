@@ -63,9 +63,10 @@ intellijPlatform {
         description = """
             O2 — Standalone agentic coding assistant for IntelliJ IDEA 2026.2+ supporting both OpenAI-compatible API keys and embedded Web Browser SSO login (Open WebUI / OIDC).
             <ul>
-                <li>Dedicated <b>O2</b> sidebar Tool Window with its own exclusive icon (independent of JetBrains AI Chat / Agents).</li>
-                <li>Flexible authentication: connect via any OpenAI-compatible API key or sign into any Open WebUI / SSO portal with IntelliJ's embedded Chromium browser.</li>
-                <li>Autonomous multi-step coding tools: project search, file read/edit/write with fuzzy matching, workspace command execution, native IntelliJ side-by-side <b>View Diff</b> approval, and secure <code>PasswordSafe</code> storage.</li>
+                <li>Dedicated <b>O2</b> sidebar Tool Window with live auth/mode indicators, in-chatbox status pill, and per-project chat history (independent of JetBrains AI Chat / Agents).</li>
+                <li>Flexible authentication: connect via any OpenAI-compatible API key or sign into any Open WebUI / OIDC SSO portal with IntelliJ's embedded Chromium browser — including background keep-alive, silent OIDC refresh, and mid-operation pause-and-resume recovery.</li>
+                <li>Clickable code navigation: click files, line numbers, classes, or methods in chat responses to jump directly via IntelliJ's native PSI indexes.</li>
+                <li>Autonomous multi-step coding tools: project search, symlink-safe file read/edit/write with fuzzy matching, OS-aware command execution with automatic bundled Maven 3 &amp; Project SDK detection, native IntelliJ side-by-side <b>View Diff</b> approval, and secure <code>PasswordSafe</code> storage.</li>
             </ul>
         """.trimIndent()
 

@@ -31,6 +31,7 @@ class WebUiClientTest {
             List<WebUiAuthClient.SavedCookie> capturedCookies = List.of(
                     new WebUiAuthClient.SavedCookie("token", "browser-jwt-1", "127.0.0.1", "/", false, true),
                     new WebUiAuthClient.SavedCookie("owui-session", "sess-abc", "127.0.0.1", "/", false, true),
+                    new WebUiAuthClient.SavedCookie("blankDomain", "ignored2", "", "/", false, true),
                     new WebUiAuthClient.SavedCookie("other", "ignored", "other.example.com", "/", true, true)
             );
 
@@ -40,6 +41,7 @@ class WebUiClientTest {
             assertEquals("Alice Smith (alice@example.com)", session.displayIdentity());
             assertEquals("browser-jwt-1", session.bearerToken());
             assertFalse(session.buildCookieHeader().contains("ignored"));
+            assertFalse(session.buildCookieHeader().contains("ignored2"));
 
             // Round-trip via SavedSession JSON (as stored in PasswordSafe)
             WebUiAuthClient.SavedSession saved = WebUiAuthClient.SavedSession.fromJson(session.toSavedSession().toJson());
@@ -101,6 +103,145 @@ class WebUiClientTest {
                     WebUiAuthClient.AuthenticationException.class,
                     () -> client.complete("qwen3-coder", List.of(cm.createMessage("user", "Ping")), null, () -> false));
             assertTrue(ex.getMessage().contains("401"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void midOperation401SilentlyRefreshesViaSsoCookieWithoutInterruptingTurn() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger tokenGen = new java.util.concurrent.atomic.AtomicInteger(1);
+        java.util.concurrent.atomic.AtomicBoolean firstChatExpired = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.atomic.AtomicReference<WebUiAuthClient.SavedSession> persisted = new java.util.concurrent.atomic.AtomicReference<>();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/config", ex -> sendJson(ex, 200,
+                "{\"status\":true,\"oauth\":{\"providers\":{\"oidc\":\"SSO\"}},\"features\":{\"enable_login_form\":false}}"));
+        server.createContext("/oauth/oidc/login", ex -> {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            ex.getResponseHeaders().add("Set-Cookie", "owui-session=st-1; Path=/");
+            ex.getResponseHeaders().add("Location", base + "/auth/realms/demo/protocol/openid-connect/auth?state=s1");
+            ex.sendResponseHeaders(302, -1);
+            ex.close();
+        });
+        server.createContext("/auth/realms/demo/protocol/openid-connect/auth", ex -> {
+            String cookie = String.join("; ", ex.getRequestHeaders().getOrDefault("Cookie", List.of()));
+            assertTrue(cookie.contains("KEYCLOAK_IDENTITY=sso-valid"), "Expected /auth SSO cookie to be sent");
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            ex.getResponseHeaders().add("Location", base + "/oauth/oidc/callback?state=s1&code=c1");
+            ex.sendResponseHeaders(302, -1);
+            ex.close();
+        });
+        server.createContext("/oauth/oidc/callback", ex -> {
+            int next = tokenGen.incrementAndGet();
+            ex.getResponseHeaders().add("Set-Cookie", "token=browser-jwt-" + next + "; Path=/; HttpOnly");
+            ex.getResponseHeaders().add("Location", "/");
+            ex.sendResponseHeaders(302, -1);
+            ex.close();
+        });
+        server.createContext("/", ex -> {
+            byte[] b = "<html><body>OK</body></html>".getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "text/html");
+            ex.sendResponseHeaders(200, b.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(b);
+            }
+        });
+        server.createContext("/api/v1/auths/", ex -> {
+            String expected = "browser-jwt-" + tokenGen.get();
+            String auth = ex.getRequestHeaders().getFirst("Authorization");
+            if (!("Bearer " + expected).equals(auth)) {
+                sendJson(ex, 401, "{\"detail\":\"Not authenticated\"}");
+                return;
+            }
+            sendJson(ex, 200, "{\"id\":\"u1\",\"name\":\"Alice\",\"email\":\"alice@example.com\",\"token\":\"" + expected + "\"}");
+        });
+        server.createContext("/api/chat/completions", ex -> {
+            if (firstChatExpired.compareAndSet(true, false)) {
+                sendJson(ex, 401, "{\"detail\":\"Session expired\"}");
+                return;
+            }
+            String expected = "browser-jwt-" + tokenGen.get();
+            String auth = ex.getRequestHeaders().getFirst("Authorization");
+            if (!("Bearer " + expected).equals(auth)) {
+                sendJson(ex, 401, "{\"detail\":\"Not authenticated\"}");
+                return;
+            }
+            sendJson(ex, 200, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Resumed seamlessly!\"}}]}");
+        });
+        server.start();
+
+        try {
+            String portalUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            WebUiAuthClient.AuthSession initial = new WebUiAuthClient.AuthSession(
+                    portalUrl,
+                    "browser-jwt-1",
+                    List.of(
+                            new WebUiAuthClient.SavedCookie("token", "browser-jwt-1", "127.0.0.1", "/", false, true),
+                            new WebUiAuthClient.SavedCookie("KEYCLOAK_IDENTITY", "sso-valid", "127.0.0.1", "/auth", false, true)
+                    ),
+                    "Alice", "alice@example.com", "user", System.currentTimeMillis());
+
+            WebUiLlmClient client = new WebUiLlmClient(initial, "qwen3-coder", 30, persisted::set,
+                    (url, cancelled) -> fail("Interactive prompt should not be needed when SSO cookie refreshes silently"));
+
+            ContextManager cm = new ContextManager();
+            LlmClient.LlmResponse resp = client.complete(
+                    "qwen3-coder", List.of(cm.createMessage("user", "Continue")), null, () -> false);
+
+            assertEquals("Resumed seamlessly!", resp.content());
+            assertEquals("browser-jwt-2", client.getSession().bearerToken());
+            assertNotNull(persisted.get());
+            assertEquals("browser-jwt-2", persisted.get().bearerToken());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void midOperation401FallsBackToInteractiveHandlerAndResumesTurn() throws Exception {
+        java.util.concurrent.atomic.AtomicBoolean firstExpired = new java.util.concurrent.atomic.AtomicBoolean(true);
+        HttpServer server = createMockPortalServer(new AtomicBoolean(false), new AtomicBoolean(false));
+        server.removeContext("/api/chat/completions");
+        server.createContext("/api/chat/completions", exchange -> {
+            if (firstExpired.compareAndSet(true, false)) {
+                sendJson(exchange, 401, "{\"detail\":\"Expired\"}");
+                return;
+            }
+            if (!isAuthorized(exchange)) {
+                sendJson(exchange, 401, "{\"detail\":\"Not authenticated\"}");
+                return;
+            }
+            sendJson(exchange, 200, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Resumed after sign-in!\"}}]}");
+        });
+        server.start();
+
+        try {
+            String portalUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            WebUiAuthClient.AuthSession expired = new WebUiAuthClient.AuthSession(
+                    portalUrl,
+                    "old-jwt",
+                    List.of(new WebUiAuthClient.SavedCookie("token", "old-jwt", "127.0.0.1", "/", false, true)),
+                    "Alice", "alice@example.com", "user", System.currentTimeMillis());
+
+            WebUiAuthClient.AuthSession fresh = new WebUiAuthClient.AuthSession(
+                    portalUrl,
+                    "browser-jwt-1",
+                    List.of(new WebUiAuthClient.SavedCookie("token", "browser-jwt-1", "127.0.0.1", "/", false, true)),
+                    "Alice", "alice@example.com", "user", System.currentTimeMillis());
+
+            java.util.concurrent.atomic.AtomicInteger prompts = new java.util.concurrent.atomic.AtomicInteger();
+            WebUiLlmClient client = new WebUiLlmClient(expired, "qwen3-coder", 30, null, (url, cancelled) -> {
+                prompts.incrementAndGet();
+                return fresh;
+            });
+
+            ContextManager cm = new ContextManager();
+            LlmClient.LlmResponse resp = client.complete(
+                    "qwen3-coder", List.of(cm.createMessage("user", "Keep going")), null, () -> false);
+
+            assertEquals(1, prompts.get());
+            assertEquals("Resumed after sign-in!", resp.content());
         } finally {
             server.stop(0);
         }

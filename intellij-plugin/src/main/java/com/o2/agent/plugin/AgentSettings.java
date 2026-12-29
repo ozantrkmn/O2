@@ -132,15 +132,18 @@ public final class AgentSettings implements PersistentStateComponent<AgentSettin
     }
 
     public void setSavedWebSession(@Nullable WebUiAuthClient.SavedSession session) {
+        updateSavedWebSessionSilently(session);
+        notifyChanged();
+    }
+
+    public void updateSavedWebSessionSilently(@Nullable WebUiAuthClient.SavedSession session) {
         if (session == null || !session.hasAuthMaterial()) {
             PasswordSafe.getInstance().setPassword(webSessionAttributes(), null);
             state.signedInUserDisplay = "";
-            notifyChanged();
             return;
         }
         PasswordSafe.getInstance().setPassword(webSessionAttributes(), session.toJson());
         state.signedInUserDisplay = session.displayIdentity();
-        notifyChanged();
     }
 
     public boolean hasSavedWebSession() {

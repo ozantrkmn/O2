@@ -490,18 +490,39 @@ public final class WorkspaceFileService {
         if (relativePath == null || relativePath.isBlank()) {
             throw new IllegalArgumentException("Empty file path.");
         }
+        Path normalizedRoot = root.toAbsolutePath().normalize();
         Path requested = Path.of(relativePath);
+        Path resolved;
         if (requested.isAbsolute()) {
-            Path normalized = requested.normalize();
-            if (normalized.startsWith(root)) {
-                return normalized;
+            resolved = requested.normalize();
+            if (!resolved.startsWith(normalizedRoot)) {
+                throw new SecurityException("Absolute paths outside the project directory are not permitted.");
             }
-            throw new SecurityException("Absolute paths outside the project directory are not permitted.");
+        } else {
+            resolved = normalizedRoot.resolve(requested).normalize();
+            if (!resolved.startsWith(normalizedRoot)) {
+                throw new SecurityException("Access outside project directory denied.");
+            }
         }
-        Path resolved = root.resolve(requested).normalize();
-        if (!resolved.startsWith(root)) {
-            throw new SecurityException("Access outside project directory denied.");
+
+        // Verify symlinks cannot escape the project root
+        try {
+            Path realRoot = Files.exists(normalizedRoot) ? normalizedRoot.toRealPath() : normalizedRoot;
+            Path check = resolved;
+            while (check != null && !Files.exists(check)) {
+                check = check.getParent();
+            }
+            if (check != null) {
+                Path realCheck = check.toRealPath();
+                if (!realCheck.startsWith(realRoot)) {
+                    throw new SecurityException("Symlink target outside project directory is not permitted.");
+                }
+            }
+        } catch (SecurityException se) {
+            throw se;
+        } catch (IOException ignored) {
         }
+
         return resolved;
     }
 

@@ -26,22 +26,32 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * Open WebUI LLM client backed by a browser-authenticated {@link WebUiAuthClient.AuthSession}.
  * Calls {@code GET /api/models} and {@code POST /api/chat/completions} using the captured session cookies
- * and Bearer token, with cancellation, retries, tool-history flattening fallback, and SSE response support.
+ * and Bearer token, with silent OIDC refresh and interactive pause-and-resume recovery on HTTP 401.
  */
 public final class WebUiLlmClient implements LlmClient {
+
+    @FunctionalInterface
+    public interface SessionRefreshHandler {
+        WebUiAuthClient.AuthSession requestInteractiveReLogin(String portalUrl, BooleanSupplier isCancelled);
+    }
 
     private static final int MAX_RETRIES = 3;
     private static final long INITIAL_BACKOFF_MS = 1000L;
 
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
 
-    private final WebUiAuthClient.AuthSession session;
+    private final Object refreshLock = new Object();
+    private volatile WebUiAuthClient.AuthSession session;
     private final String defaultModel;
     private final int timeoutSeconds;
+    private final WebUiAuthClient authClient;
+    private final Consumer<WebUiAuthClient.SavedSession> onSessionUpdated;
+    private final SessionRefreshHandler interactiveRefreshHandler;
 
     private final Set<String> modelsWithoutNativeTools = ConcurrentHashMap.newKeySet();
     private final Set<String> modelsRequiringFlattenedToolHistory = ConcurrentHashMap.newKeySet();
@@ -50,47 +60,72 @@ public final class WebUiLlmClient implements LlmClient {
             WebUiAuthClient.AuthSession session,
             String defaultModel,
             int timeoutSeconds) {
+        this(session, defaultModel, timeoutSeconds, null, null);
+    }
+
+    public WebUiLlmClient(
+            WebUiAuthClient.AuthSession session,
+            String defaultModel,
+            int timeoutSeconds,
+            Consumer<WebUiAuthClient.SavedSession> onSessionUpdated,
+            SessionRefreshHandler interactiveRefreshHandler) {
         if (session == null) {
             throw new IllegalArgumentException("An authenticated browser session is required.");
         }
         this.session = session;
         this.defaultModel = defaultModel == null ? "" : defaultModel.trim();
         this.timeoutSeconds = Math.max(30, timeoutSeconds);
+        this.authClient = new WebUiAuthClient();
+        this.onSessionUpdated = onSessionUpdated;
+        this.interactiveRefreshHandler = interactiveRefreshHandler;
+        if (onSessionUpdated != null) {
+            this.session.setOnSessionUpdated(onSessionUpdated);
+        }
     }
 
     public WebUiAuthClient.AuthSession getSession() {
         return session;
     }
 
+    public boolean keepAliveAndSilentRefresh() {
+        WebUiAuthClient.AuthSession cur = this.session;
+        try {
+            if (authClient.keepAlive(cur)) {
+                return true;
+            }
+        } catch (Exception ignored) {
+            return true; // Transient network hiccup: don't prematurely mark session expired
+        }
+        WebUiAuthClient.AuthSession refreshed = tryRefreshSession(cur, false, () -> false);
+        return refreshed != null;
+    }
+
     public void signOut() {
+        WebUiAuthClient.AuthSession cur = this.session;
         try {
             HttpRequest.Builder req = HttpRequest.newBuilder()
-                    .uri(URI.create(session.portalUrl() + "/api/v1/auths/signout"))
+                    .uri(URI.create(cur.portalUrl() + "/api/v1/auths/signout"))
                     .timeout(Duration.ofSeconds(5))
-                    .header("Origin", session.portalOrigin())
-                    .header("Referer", session.portalUrl() + "/")
+                    .header("Origin", cur.portalOrigin())
+                    .header("Referer", cur.portalUrl() + "/")
                     .header("User-Agent", WebUiAuthClient.USER_AGENT)
                     .GET();
-            applyAuthHeaders(req);
-            session.httpClient().send(req.build(), HttpResponse.BodyHandlers.discarding());
+            applyAuthHeaders(cur, req, "/api/v1/auths/signout");
+            cur.httpClient().send(req.build(), HttpResponse.BodyHandlers.discarding());
         } catch (Exception ignored) {
         }
     }
 
     @Override
     public List<String> listAvailableModels() throws Exception {
-        HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
-                .uri(URI.create(session.portalUrl() + "/api/models"))
-                .timeout(Duration.ofSeconds(15))
-                .header("Accept", "application/json")
-                .header("Origin", session.portalOrigin())
-                .header("Referer", session.portalUrl() + "/")
-                .header("User-Agent", WebUiAuthClient.USER_AGENT)
-                .GET();
-        applyAuthHeaders(reqBuilder);
-
-        HttpResponse<String> resp = session.httpClient().send(reqBuilder.build(), HttpResponse.BodyHandlers.ofString());
-        session.applyResponseCookies(resp);
+        WebUiAuthClient.AuthSession cur = this.session;
+        HttpResponse<String> resp = sendListModels(cur);
+        if (resp.statusCode() == 401) {
+            WebUiAuthClient.AuthSession refreshed = tryRefreshSession(cur, false, () -> false);
+            if (refreshed != null) {
+                resp = sendListModels(refreshed);
+            }
+        }
 
         if (resp.statusCode() == 401) {
             throw new WebUiAuthClient.AuthenticationException(
@@ -124,6 +159,22 @@ public final class WebUiLlmClient implements LlmClient {
         return sorted;
     }
 
+    private HttpResponse<String> sendListModels(WebUiAuthClient.AuthSession cur)
+            throws IOException, InterruptedException {
+        HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+                .uri(URI.create(cur.portalUrl() + "/api/models"))
+                .timeout(Duration.ofSeconds(15))
+                .header("Accept", "application/json")
+                .header("Origin", cur.portalOrigin())
+                .header("Referer", cur.portalUrl() + "/")
+                .header("User-Agent", WebUiAuthClient.USER_AGENT)
+                .GET();
+        applyAuthHeaders(cur, reqBuilder, "/api/models");
+        HttpResponse<String> resp = cur.httpClient().send(reqBuilder.build(), HttpResponse.BodyHandlers.ofString());
+        cur.applyResponseCookies(resp);
+        return resp;
+    }
+
     @Override
     public LlmResponse complete(
             String modelOverride,
@@ -147,7 +198,7 @@ public final class WebUiLlmClient implements LlmClient {
                 ? OpenAiClient.flattenToolHistory(messageHistory)
                 : messageHistory;
 
-        HttpResponse<String> response = sendWithRetries(
+        HttpResponse<String> response = sendWithRetriesAndAuthRecovery(
                 effectiveModel, outgoingMessages, sendTools ? tools : null, isCancelled);
 
         if (response.statusCode() == 403 && isRestrictedCloudViolation(response.body())) {
@@ -163,7 +214,7 @@ public final class WebUiLlmClient implements LlmClient {
             modelsRequiringFlattenedToolHistory.add(effectiveModel);
             useFlattenedHistory = true;
             outgoingMessages = OpenAiClient.flattenToolHistory(messageHistory);
-            response = sendWithRetries(effectiveModel, outgoingMessages, sendTools ? tools : null, isCancelled);
+            response = sendWithRetriesAndAuthRecovery(effectiveModel, outgoingMessages, sendTools ? tools : null, isCancelled);
         }
 
         // Stage 2 fallback: drop native tools parameter and keep flattened history
@@ -174,7 +225,7 @@ public final class WebUiLlmClient implements LlmClient {
             if (!useFlattenedHistory && hasToolHistory) {
                 outgoingMessages = OpenAiClient.flattenToolHistory(messageHistory);
             }
-            response = sendWithRetries(effectiveModel, outgoingMessages, null, isCancelled);
+            response = sendWithRetriesAndAuthRecovery(effectiveModel, outgoingMessages, null, isCancelled);
         }
 
         int statusCode = response.statusCode();
@@ -190,7 +241,7 @@ public final class WebUiLlmClient implements LlmClient {
         return parseResponse(response.body());
     }
 
-    private HttpResponse<String> sendWithRetries(
+    private HttpResponse<String> sendWithRetriesAndAuthRecovery(
             String effectiveModel,
             List<JsonObject> messageHistory,
             JsonArray tools,
@@ -213,26 +264,34 @@ public final class WebUiLlmClient implements LlmClient {
 
         String requestJson = GSON.toJson(requestBody);
         long backoffMs = INITIAL_BACKOFF_MS;
+        boolean attemptedAuthRecovery = false;
 
         for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
             if (isCancelled != null && isCancelled.getAsBoolean()) {
                 throw new CancellationException("Cancelled by user.");
             }
-            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
-                    .uri(URI.create(session.portalUrl() + "/api/chat/completions"))
-                    .timeout(Duration.ofSeconds(timeoutSeconds))
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "application/json")
-                    .header("Origin", session.portalOrigin())
-                    .header("Referer", session.portalUrl() + "/")
-                    .header("User-Agent", WebUiAuthClient.USER_AGENT)
-                    .POST(HttpRequest.BodyPublishers.ofString(requestJson));
-            applyAuthHeaders(reqBuilder);
+            WebUiAuthClient.AuthSession cur = this.session;
+            HttpRequest request = buildChatRequest(cur, requestJson);
 
             try {
-                HttpResponse<String> response = sendCancellable(reqBuilder.build(), isCancelled);
-                session.applyResponseCookies(response);
+                HttpResponse<String> response = sendCancellable(cur, request, isCancelled);
+                cur.applyResponseCookies(response);
                 int status = response.statusCode();
+
+                if (status == 401 && !attemptedAuthRecovery) {
+                    attemptedAuthRecovery = true;
+                    WebUiAuthClient.AuthSession refreshed = tryRefreshSession(cur, true, isCancelled);
+                    if (isCancelled != null && isCancelled.getAsBoolean()) {
+                        throw new CancellationException("Cancelled by user.");
+                    }
+                    if (refreshed != null) {
+                        HttpRequest retriedRequest = buildChatRequest(refreshed, requestJson);
+                        response = sendCancellable(refreshed, retriedRequest, isCancelled);
+                        refreshed.applyResponseCookies(response);
+                        status = response.statusCode();
+                    }
+                }
+
                 if (isRetryableStatus(status) && attempt < MAX_RETRIES) {
                     sleepCancellable(backoffMs, isCancelled);
                     backoffMs *= 2;
@@ -250,23 +309,76 @@ public final class WebUiLlmClient implements LlmClient {
         throw new IllegalStateException("Exhausted LLM retries.");
     }
 
-    private void applyAuthHeaders(HttpRequest.Builder reqBuilder) {
-        String cookieHeader = session.buildCookieHeader();
+    private WebUiAuthClient.AuthSession tryRefreshSession(
+            WebUiAuthClient.AuthSession expired,
+            boolean allowInteractive,
+            BooleanSupplier isCancelled) {
+        synchronized (refreshLock) {
+            // If another thread already refreshed the session, reuse it
+            if (this.session != expired) {
+                return this.session;
+            }
+            if (isCancelled != null && isCancelled.getAsBoolean()) {
+                return null;
+            }
+
+            // 1. Try silent OIDC refresh using existing SSO cookies (no UI popup)
+            WebUiAuthClient.AuthSession refreshed = authClient.trySilentOidcRefresh(expired);
+
+            // 2. If SSO session itself expired and we're in an active operation, pause and ask user to re-login
+            if (refreshed == null && allowInteractive && interactiveRefreshHandler != null) {
+                if (isCancelled != null && isCancelled.getAsBoolean()) {
+                    return null;
+                }
+                refreshed = interactiveRefreshHandler.requestInteractiveReLogin(expired.portalUrl(), isCancelled);
+            }
+
+            if (refreshed != null) {
+                if (onSessionUpdated != null) {
+                    refreshed.setOnSessionUpdated(onSessionUpdated);
+                    try {
+                        onSessionUpdated.accept(refreshed.toSavedSession());
+                    } catch (Exception ignored) {
+                    }
+                }
+                this.session = refreshed;
+            }
+            return refreshed;
+        }
+    }
+
+    private HttpRequest buildChatRequest(WebUiAuthClient.AuthSession cur, String requestJson) {
+        HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
+                .uri(URI.create(cur.portalUrl() + "/api/chat/completions"))
+                .timeout(Duration.ofSeconds(timeoutSeconds))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .header("Origin", cur.portalOrigin())
+                .header("Referer", cur.portalUrl() + "/")
+                .header("User-Agent", WebUiAuthClient.USER_AGENT)
+                .POST(HttpRequest.BodyPublishers.ofString(requestJson));
+        applyAuthHeaders(cur, reqBuilder, "/api/chat/completions");
+        return reqBuilder.build();
+    }
+
+    private void applyAuthHeaders(WebUiAuthClient.AuthSession cur, HttpRequest.Builder reqBuilder, String path) {
+        String cookieHeader = cur.buildCookieHeaderForPath(path);
         if (!cookieHeader.isEmpty()) {
             reqBuilder.header("Cookie", cookieHeader);
         }
-        String token = session.bearerToken();
+        String token = cur.bearerToken();
         if (token != null && !token.isBlank()) {
             reqBuilder.header("Authorization", "Bearer " + token);
         }
     }
 
     private HttpResponse<String> sendCancellable(
+            WebUiAuthClient.AuthSession cur,
             HttpRequest request,
             BooleanSupplier isCancelled) throws Exception {
 
         CompletableFuture<HttpResponse<String>> future =
-                session.httpClient().sendAsync(request, HttpResponse.BodyHandlers.ofString());
+                cur.httpClient().sendAsync(request, HttpResponse.BodyHandlers.ofString());
 
         while (true) {
             if (isCancelled != null && isCancelled.getAsBoolean()) {

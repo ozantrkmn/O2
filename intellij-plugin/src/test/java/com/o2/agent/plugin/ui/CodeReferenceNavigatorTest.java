@@ -103,5 +103,13 @@ class CodeReferenceNavigatorTest {
         assertNotNull(ctxMethod);
         assertEquals(ctrl, ctxMethod.file());
         assertEquals(4, ctxMethod.lineNumber());
+
+        // Out-of-workspace absolute paths are rejected
+        Path outside = Files.createTempFile("o2-outside", ".java");
+        try {
+            assertNull(CodeReferenceNavigator.resolve(tempDir, outside.toAbsolutePath().toString(), files, Set.of(), ""));
+        } finally {
+            Files.deleteIfExists(outside);
+        }
     }
 }

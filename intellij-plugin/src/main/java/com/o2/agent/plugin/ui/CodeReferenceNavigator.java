@@ -377,8 +377,12 @@ public final class CodeReferenceNavigator {
         }
         try {
             Path p = Path.of(rawPath);
-            if (p.isAbsolute() && Files.isRegularFile(p)) {
-                return p.normalize();
+            if (p.isAbsolute()) {
+                Path norm = p.normalize();
+                if (norm.startsWith(root) && Files.isRegularFile(norm)) {
+                    return norm;
+                }
+                return null;
             }
         } catch (Exception ignored) {
         }

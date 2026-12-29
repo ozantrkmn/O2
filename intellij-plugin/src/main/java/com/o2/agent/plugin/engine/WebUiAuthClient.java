@@ -108,12 +108,13 @@ public final class WebUiAuthClient {
         private final String portalUrl;
         private final String portalOrigin;
         private final HttpClient httpClient;
-        private final Map<String, String> cookies = new ConcurrentHashMap<>();
+        private final Map<String, SavedCookie> cookies = new ConcurrentHashMap<>();
         private volatile String bearerToken;
         private final String userName;
         private final String userEmail;
         private final String userRole;
         private final long authenticatedAtMs;
+        private volatile java.util.function.Consumer<SavedSession> onSessionUpdated;
 
         public AuthSession(
                 String portalUrl,
@@ -123,13 +124,26 @@ public final class WebUiAuthClient {
                 String userEmail,
                 String userRole,
                 long authenticatedAtMs) {
+            this(portalUrl, bearerToken, mapToSavedCookies(portalUrl, initialCookies), userName, userEmail, userRole, authenticatedAtMs);
+        }
+
+        public AuthSession(
+                String portalUrl,
+                String bearerToken,
+                List<SavedCookie> initialCookies,
+                String userName,
+                String userEmail,
+                String userRole,
+                long authenticatedAtMs) {
             this.portalUrl = extractPortalUrl(portalUrl);
             this.portalOrigin = this.portalUrl.isEmpty() ? "" : extractOrigin(URI.create(this.portalUrl));
             this.bearerToken = bearerToken == null ? "" : bearerToken.trim();
             if (initialCookies != null) {
-                for (Map.Entry<String, String> e : initialCookies.entrySet()) {
-                    if (e.getKey() != null && !e.getKey().isBlank() && e.getValue() != null) {
-                        this.cookies.put(e.getKey().trim(), e.getValue());
+                for (SavedCookie c : initialCookies) {
+                    if (c != null && c.name() != null && !c.name().isBlank() && c.value() != null) {
+                        String path = (c.path() == null || c.path().isBlank()) ? "/" : c.path().trim();
+                        String key = cookieKey(c.name().trim(), path);
+                        this.cookies.put(key, new SavedCookie(c.name().trim(), c.value(), c.domain(), path, c.secure(), c.httpOnly()));
                     }
                 }
             }
@@ -141,6 +155,35 @@ public final class WebUiAuthClient {
                     .followRedirects(HttpClient.Redirect.NEVER)
                     .connectTimeout(Duration.ofSeconds(20))
                     .build();
+        }
+
+        private static List<SavedCookie> mapToSavedCookies(String portalUrl, Map<String, String> map) {
+            List<SavedCookie> list = new ArrayList<>();
+            if (map == null || map.isEmpty()) {
+                return list;
+            }
+            String normalized = extractPortalUrl(portalUrl);
+            String host = "";
+            boolean isHttps = false;
+            if (!normalized.isEmpty()) {
+                URI uri = URI.create(normalized);
+                host = uri.getHost() != null ? uri.getHost() : "";
+                isHttps = "https".equalsIgnoreCase(uri.getScheme());
+            }
+            for (Map.Entry<String, String> e : map.entrySet()) {
+                if (e.getKey() != null && !e.getKey().isBlank() && e.getValue() != null) {
+                    list.add(new SavedCookie(e.getKey().trim(), e.getValue(), host, "/", isHttps, true));
+                }
+            }
+            return list;
+        }
+
+        private static String cookieKey(String name, String path) {
+            return name + "@" + (path == null || path.isBlank() ? "/" : path);
+        }
+
+        public void setOnSessionUpdated(java.util.function.Consumer<SavedSession> listener) {
+            this.onSessionUpdated = listener;
         }
 
         public String portalUrl() {
@@ -180,11 +223,29 @@ public final class WebUiAuthClient {
         }
 
         public String buildCookieHeader() {
+            return buildCookieHeaderForPath("/");
+        }
+
+        public String buildCookieHeaderForPath(String requestPath) {
             if (cookies.isEmpty()) {
                 return "";
             }
+            String normReqPath = (requestPath == null || requestPath.isBlank()) ? "/" : requestPath;
+            Map<String, String> selected = new LinkedHashMap<>();
+            // More specific paths override "/" when same cookie name exists
+            List<SavedCookie> matching = new ArrayList<>();
+            for (SavedCookie c : cookies.values()) {
+                String cPath = (c.path() == null || c.path().isBlank()) ? "/" : c.path();
+                if (cookiePathMatches(cPath, normReqPath)) {
+                    matching.add(c);
+                }
+            }
+            matching.sort(java.util.Comparator.comparingInt(c -> c.path() == null ? 0 : c.path().length()));
+            for (SavedCookie c : matching) {
+                selected.put(c.name(), c.value());
+            }
             StringBuilder sb = new StringBuilder();
-            for (Map.Entry<String, String> entry : cookies.entrySet()) {
+            for (Map.Entry<String, String> entry : selected.entrySet()) {
                 if (sb.length() > 0) {
                     sb.append("; ");
                 }
@@ -193,11 +254,27 @@ public final class WebUiAuthClient {
             return sb.toString();
         }
 
-        public void applyResponseCookies(HttpResponse<?> response) {
+        private static boolean cookiePathMatches(String cookiePath, String requestPath) {
+            if ("/".equals(cookiePath) || cookiePath.isEmpty()) {
+                return true;
+            }
+            String clean = cookiePath.endsWith("/") ? cookiePath.substring(0, cookiePath.length() - 1) : cookiePath;
+            return requestPath.equals(clean) || requestPath.startsWith(clean + "/");
+        }
+
+        public boolean applyResponseCookies(HttpResponse<?> response) {
             if (response == null) {
-                return;
+                return false;
             }
             List<String> setCookies = response.headers().allValues("Set-Cookie");
+            if (setCookies.isEmpty()) {
+                return false;
+            }
+            URI uri = URI.create(portalUrl);
+            String defaultHost = uri.getHost() != null ? uri.getHost() : "";
+            boolean isHttps = "https".equalsIgnoreCase(uri.getScheme());
+            boolean changed = false;
+
             for (String header : setCookies) {
                 if (header == null || header.isBlank()) {
                     continue;
@@ -213,46 +290,79 @@ public final class WebUiAuthClient {
                 }
                 String name = nameVal.substring(0, eq).trim();
                 String value = nameVal.substring(eq + 1).trim();
+                String path = "/";
+                String domain = defaultHost;
                 boolean expired = false;
+                boolean secure = isHttps;
+                boolean httpOnly = false;
                 for (int i = 1; i < parts.length; i++) {
-                    String attr = parts[i].trim().toLowerCase(Locale.ROOT);
+                    String rawAttr = parts[i].trim();
+                    String attr = rawAttr.toLowerCase(Locale.ROOT);
                     if (attr.startsWith("max-age=")) {
                         try {
-                            if (Long.parseLong(attr.substring("max-age=".length()).trim()) <= 0) {
+                            if (Long.parseLong(rawAttr.substring("max-age=".length()).trim()) <= 0) {
                                 expired = true;
                             }
                         } catch (NumberFormatException ignored) {
                         }
+                    } else if (attr.startsWith("path=")) {
+                        String p = rawAttr.substring("path=".length()).trim();
+                        if (!p.isEmpty()) {
+                            path = p;
+                        }
+                    } else if (attr.startsWith("domain=")) {
+                        String d = rawAttr.substring("domain=".length()).trim();
+                        if (!d.isEmpty()) {
+                            domain = d;
+                        }
+                    } else if ("secure".equals(attr)) {
+                        secure = true;
+                    } else if ("httponly".equals(attr)) {
+                        httpOnly = true;
                     }
                 }
+                String key = cookieKey(name, path);
                 if (expired || value.isEmpty()) {
-                    cookies.remove(name);
+                    if (cookies.remove(key) != null) {
+                        changed = true;
+                    }
                 } else {
-                    cookies.put(name, value);
-                    if ("token".equals(name) && !value.isBlank()) {
+                    SavedCookie prev = cookies.put(key, new SavedCookie(name, value, domain, path, secure, httpOnly));
+                    if (prev == null || !value.equals(prev.value())) {
+                        changed = true;
+                    }
+                    if ("token".equals(name) && !value.isBlank() && !value.equals(this.bearerToken)) {
                         this.bearerToken = value;
+                        changed = true;
                     }
                 }
             }
+            if (changed) {
+                java.util.function.Consumer<SavedSession> listener = this.onSessionUpdated;
+                if (listener != null) {
+                    try {
+                        listener.accept(toSavedSession());
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            return changed;
         }
 
         public SavedSession toSavedSession() {
-            URI uri = URI.create(portalUrl);
-            String host = uri.getHost() != null ? uri.getHost() : "";
-            boolean isHttps = "https".equalsIgnoreCase(uri.getScheme());
-            List<SavedCookie> savedCookies = new ArrayList<>();
-            for (Map.Entry<String, String> entry : cookies.entrySet()) {
-                savedCookies.add(new SavedCookie(entry.getKey(), entry.getValue(), host, "/", isHttps, true));
-            }
             return new SavedSession(
                     portalUrl,
                     bearerToken,
-                    savedCookies,
+                    new ArrayList<>(cookies.values()),
                     userName,
                     userEmail,
                     userRole,
                     authenticatedAtMs
             );
+        }
+
+        List<SavedCookie> snapshotCookies() {
+            return new ArrayList<>(cookies.values());
         }
     }
 
@@ -430,7 +540,7 @@ public final class WebUiAuthClient {
         String portalHost = portalUri.getHost() != null ? portalUri.getHost().toLowerCase(Locale.ROOT) : "";
         String portalOrigin = extractOrigin(portalUri);
 
-        Map<String, String> cookieMap = new LinkedHashMap<>();
+        List<SavedCookie> matchingCookies = new ArrayList<>();
         String cookieToken = "";
         if (capturedCookies != null) {
             for (SavedCookie c : capturedCookies) {
@@ -440,7 +550,7 @@ public final class WebUiAuthClient {
                 if (!cookieDomainMatches(c.domain(), portalHost)) {
                     continue;
                 }
-                cookieMap.put(c.name().trim(), c.value());
+                matchingCookies.add(c);
                 if ("token".equals(c.name().trim()) && !c.value().isBlank()) {
                     cookieToken = c.value().trim();
                 }
@@ -448,11 +558,11 @@ public final class WebUiAuthClient {
         }
 
         String candidateToken = firstNonBlank(localStorageToken, cookieToken);
-        if (candidateToken.isEmpty() && cookieMap.isEmpty()) {
+        if (candidateToken.isEmpty() && matchingCookies.isEmpty()) {
             throw new AuthenticationException("No authentication cookies or token found in browser yet.");
         }
 
-        AuthSession probe = new AuthSession(portalUrl, candidateToken, cookieMap, "", "", "", System.currentTimeMillis());
+        AuthSession probe = new AuthSession(portalUrl, candidateToken, matchingCookies, "", "", "", System.currentTimeMillis());
         HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
                 .uri(URI.create(portalUrl + "/api/v1/auths/"))
                 .timeout(Duration.ofSeconds(15))
@@ -462,7 +572,7 @@ public final class WebUiAuthClient {
                 .header("User-Agent", USER_AGENT)
                 .GET();
 
-        String cookieHeader = probe.buildCookieHeader();
+        String cookieHeader = probe.buildCookieHeaderForPath("/api/v1/auths/");
         if (!cookieHeader.isEmpty()) {
             reqBuilder.header("Cookie", cookieHeader);
         }
@@ -498,12 +608,122 @@ public final class WebUiAuthClient {
         return new AuthSession(
                 portalUrl,
                 finalToken,
-                probe.cookies,
+                probe.snapshotCookies(),
                 name,
                 email,
                 role,
                 System.currentTimeMillis()
         );
+    }
+
+    /**
+     * Pings {@code GET <portalUrl>/api/v1/auths/} to keep the server's idle session timer alive
+     * and persist any rotated cookies. Returns {@code true} if the session is still valid,
+     * {@code false} if unauthorized (401/403).
+     */
+    public boolean keepAlive(AuthSession session) throws IOException, InterruptedException {
+        if (session == null) {
+            return false;
+        }
+        HttpRequest.Builder req = HttpRequest.newBuilder()
+                .uri(URI.create(session.portalUrl() + "/api/v1/auths/"))
+                .timeout(Duration.ofSeconds(10))
+                .header("Accept", "application/json")
+                .header("Origin", session.portalOrigin())
+                .header("Referer", session.portalUrl() + "/")
+                .header("User-Agent", USER_AGENT)
+                .GET();
+        String cookieHeader = session.buildCookieHeaderForPath("/api/v1/auths/");
+        if (!cookieHeader.isEmpty()) {
+            req.header("Cookie", cookieHeader);
+        }
+        if (!session.bearerToken().isEmpty()) {
+            req.header("Authorization", "Bearer " + session.bearerToken());
+        }
+        HttpResponse<String> resp = session.httpClient().send(req.build(), HttpResponse.BodyHandlers.ofString());
+        session.applyResponseCookies(resp);
+        return resp.statusCode() >= 200 && resp.statusCode() < 300;
+    }
+
+    /**
+     * Attempts a silent background OIDC redirect refresh using existing SSO cookies stored in {@code currentSession}.
+     * If the identity provider's SSO session is still active and redirects cleanly back to the portal without
+     * requiring interactive login, returns a fresh verified {@link AuthSession}; otherwise returns {@code null}.
+     */
+    public AuthSession trySilentOidcRefresh(AuthSession currentSession) {
+        if (currentSession == null || currentSession.portalUrl().isEmpty()) {
+            return null;
+        }
+        try {
+            String portalUrl = currentSession.portalUrl();
+            String startUrl = resolveLoginStartUrl(portalUrl);
+            if (!startUrl.contains("/oauth/")) {
+                return null;
+            }
+
+            AuthSession working = new AuthSession(
+                    portalUrl,
+                    "",
+                    currentSession.snapshotCookies(),
+                    currentSession.userName(),
+                    currentSession.userEmail(),
+                    currentSession.userRole(),
+                    System.currentTimeMillis());
+
+            URI portalUri = URI.create(portalUrl);
+            String portalHost = portalUri.getHost() != null ? portalUri.getHost().toLowerCase(Locale.ROOT) : "";
+            URI currentUri = URI.create(startUrl);
+            String fragmentToken = "";
+
+            for (int hop = 0; hop < 10; hop++) {
+                // Only send cookies to hosts matching the portal host
+                HttpRequest.Builder req = HttpRequest.newBuilder()
+                        .uri(currentUri)
+                        .timeout(Duration.ofSeconds(10))
+                        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                        .header("User-Agent", USER_AGENT)
+                        .GET();
+                String curHost = currentUri.getHost() != null ? currentUri.getHost().toLowerCase(Locale.ROOT) : "";
+                if (curHost.equals(portalHost)) {
+                    String cookieHeader = working.buildCookieHeaderForPath(currentUri.getPath());
+                    if (!cookieHeader.isEmpty()) {
+                        req.header("Cookie", cookieHeader);
+                    }
+                }
+                HttpResponse<String> resp = working.httpClient().send(req.build(), HttpResponse.BodyHandlers.ofString());
+                if (curHost.equals(portalHost)) {
+                    working.applyResponseCookies(resp);
+                }
+
+                int status = resp.statusCode();
+                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                    String loc = resp.headers().firstValue("Location").orElse("");
+                    if (loc.isBlank()) {
+                        return null;
+                    }
+                    currentUri = currentUri.resolve(loc);
+                    String frag = currentUri.getRawFragment();
+                    if (frag != null && frag.contains("token=")) {
+                        for (String pair : frag.split("&")) {
+                            int eq = pair.indexOf('=');
+                            if (eq > 0 && "token".equals(pair.substring(0, eq))) {
+                                fragmentToken = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8).trim();
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Landed on a 200 OK page: only proceed if we actually returned to the authenticated portal
+                if (status >= 200 && status < 300 && isAuthenticatedPortalUrl(currentUri.toString(), portalUrl)) {
+                    return verifyBrowserCapture(portalUrl, fragmentToken, working.snapshotCookies());
+                }
+                // Otherwise IdP showed a login page / MFA form -> interactive sign-in required
+                return null;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
     }
 
     /**
@@ -513,18 +733,10 @@ public final class WebUiAuthClient {
         if (saved == null || !saved.hasAuthMaterial()) {
             return null;
         }
-        Map<String, String> map = new LinkedHashMap<>();
-        if (saved.cookies() != null) {
-            for (SavedCookie c : saved.cookies()) {
-                if (c != null && c.name() != null && !c.name().isBlank() && c.value() != null) {
-                    map.put(c.name().trim(), c.value());
-                }
-            }
-        }
         return new AuthSession(
                 saved.portalUrl(),
                 saved.bearerToken(),
-                map,
+                saved.cookies(),
                 saved.userName(),
                 saved.userEmail(),
                 saved.userRole(),
@@ -534,7 +746,7 @@ public final class WebUiAuthClient {
 
     static boolean cookieDomainMatches(String cookieDomain, String host) {
         if (cookieDomain == null || cookieDomain.isBlank() || host == null || host.isBlank()) {
-            return true;
+            return false;
         }
         String d = cookieDomain.trim().toLowerCase(Locale.ROOT);
         String h = host.trim().toLowerCase(Locale.ROOT);

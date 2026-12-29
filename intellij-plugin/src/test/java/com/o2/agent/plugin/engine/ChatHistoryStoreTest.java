@@ -115,7 +115,7 @@ class ChatHistoryStoreTest {
     @Test
     void deriveTitleNormalizesWhitespaceAndTruncatesLongPrompts() {
         assertEquals("New Chat", ChatHistoryStore.deriveTitle("   "));
-        assertEquals("Fix NPE in BoardingCard", ChatHistoryStore.deriveTitle("  Fix NPE\nin   BoardingCard "));
+        assertEquals("Fix NPE in OrderService", ChatHistoryStore.deriveTitle("  Fix NPE\nin   OrderService "));
         String longPrompt = "A".repeat(100);
         String derived = ChatHistoryStore.deriveTitle(longPrompt);
         assertEquals(54, derived.length());

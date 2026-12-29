@@ -272,11 +272,17 @@ public final class ChatHistoryStore {
     }
 
     private Path chatFile(String chatId) {
-        return storageDir.resolve(sanitizeId(chatId) + ".json");
+        String safe = sanitizeId(chatId);
+        Path resolved = storageDir.resolve(safe + ".json").normalize();
+        if (!resolved.startsWith(storageDir)) {
+            throw new SecurityException("Invalid chat id: " + chatId);
+        }
+        return resolved;
     }
 
     private static String sanitizeId(String id) {
-        return id.replaceAll("[^A-Za-z0-9._-]", "_");
+        String cleaned = (id == null ? "" : id).replaceAll("[^A-Za-z0-9_-]", "_");
+        return cleaned.isEmpty() ? "chat" : cleaned;
     }
 
     private static String sha256Short(String input) {

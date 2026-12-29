@@ -66,6 +66,14 @@ public final class WebUiLoginDialog extends DialogWrapper {
     private List<String> discoveredModels = Collections.emptyList();
 
     public WebUiLoginDialog(@Nullable Project project, @Nullable String initialUrl, boolean clearCookiesFirst) {
+        this(project, initialUrl, clearCookiesFirst, "Sign In with Web Browser");
+    }
+
+    public WebUiLoginDialog(
+            @Nullable Project project,
+            @Nullable String initialUrl,
+            boolean clearCookiesFirst,
+            @Nullable String customTitle) {
         super(project, true);
         String configured = initialUrl != null && !initialUrl.isBlank()
                 ? initialUrl.trim()
@@ -77,7 +85,7 @@ public final class WebUiLoginDialog extends DialogWrapper {
         this.activePortalUrl = WebUiAuthClient.extractPortalUrl(trimmedInitial);
         this.clearCookiesFirst = clearCookiesFirst;
 
-        setTitle("Sign In with Web Browser");
+        setTitle(customTitle != null && !customTitle.isBlank() ? customTitle : "Sign In with Web Browser");
         setOKButtonText("Use Current Session");
         setCancelButtonText("Cancel");
 
@@ -364,33 +372,46 @@ public final class WebUiLoginDialog extends DialogWrapper {
         if (browser == null) {
             return result;
         }
-        List<JBCefCookie> rawCookies = null;
-        try {
-            rawCookies = browser.getJBCefCookieManager().getCookies(portal, true).get(5, TimeUnit.SECONDS);
-        } catch (Exception ignored) {
-        }
-        if (rawCookies == null || rawCookies.isEmpty()) {
+        java.util.Map<String, WebUiAuthClient.SavedCookie> dedup = new java.util.LinkedHashMap<>();
+        List<String> urlsToQuery = List.of(portal, portal + "/auth");
+        for (String u : urlsToQuery) {
             try {
-                rawCookies = browser.getJBCefCookieManager().getCookies();
+                List<JBCefCookie> batch = browser.getJBCefCookieManager().getCookies(u, true).get(5, TimeUnit.SECONDS);
+                addCookiesToMap(dedup, batch);
             } catch (Exception ignored) {
             }
         }
-        if (rawCookies != null) {
-            for (JBCefCookie c : rawCookies) {
-                if (c == null || c.getName() == null || c.getName().isBlank()) {
-                    continue;
-                }
-                result.add(new WebUiAuthClient.SavedCookie(
-                        c.getName(),
-                        c.getValue() != null ? c.getValue() : "",
-                        c.getDomain() != null ? c.getDomain() : "",
-                        c.getPath() != null ? c.getPath() : "/",
-                        c.isSecure(),
-                        c.isHttpOnly()
-                ));
+        if (dedup.isEmpty()) {
+            try {
+                addCookiesToMap(dedup, browser.getJBCefCookieManager().getCookies());
+            } catch (Exception ignored) {
             }
         }
+        result.addAll(dedup.values());
         return result;
+    }
+
+    private static void addCookiesToMap(
+            java.util.Map<String, WebUiAuthClient.SavedCookie> target,
+            List<JBCefCookie> rawCookies) {
+        if (rawCookies == null) {
+            return;
+        }
+        for (JBCefCookie c : rawCookies) {
+            if (c == null || c.getName() == null || c.getName().isBlank()) {
+                continue;
+            }
+            String path = (c.getPath() == null || c.getPath().isBlank()) ? "/" : c.getPath();
+            String key = c.getName() + "@" + path;
+            target.put(key, new WebUiAuthClient.SavedCookie(
+                    c.getName(),
+                    c.getValue() != null ? c.getValue() : "",
+                    c.getDomain() != null ? c.getDomain() : "",
+                    path,
+                    c.isSecure(),
+                    c.isHttpOnly()
+            ));
+        }
     }
 
     private void setStatus(String message, boolean isError) {
