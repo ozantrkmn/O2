@@ -260,8 +260,8 @@ public final class WebUiLoginDialog extends DialogWrapper {
         ApplicationManager.getApplication().executeOnPooledThread(() -> {
             if (clearCookies) {
                 try {
-                    browser.getJBCefCookieManager().deleteCookies(portal, true);
-                    browser.getJBCefCookieManager().deleteCookies(portal + "/auth", true);
+                    browser.getJBCefCookieManager().deleteCookies(portal, null).get(5, TimeUnit.SECONDS);
+                    browser.getJBCefCookieManager().deleteCookies(portal + "/auth", null).get(5, TimeUnit.SECONDS);
                 } catch (Exception ignored) {
                 }
             }
@@ -383,7 +383,7 @@ public final class WebUiLoginDialog extends DialogWrapper {
         }
         if (dedup.isEmpty()) {
             try {
-                addCookiesToMap(dedup, browser.getJBCefCookieManager().getCookies());
+                addCookiesToMap(dedup, browser.getJBCefCookieManager().getCookies(null, true).get(5, TimeUnit.SECONDS));
             } catch (Exception ignored) {
             }
         }

@@ -3,15 +3,12 @@ package com.o2.agent.plugin;
 import com.intellij.credentialStore.CredentialAttributes;
 import com.intellij.credentialStore.CredentialAttributesKt;
 import com.intellij.ide.passwordSafe.PasswordSafe;
-import com.intellij.ide.plugins.IdeaPluginDescriptor;
-import com.intellij.ide.plugins.PluginManagerCore;
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.components.PersistentStateComponent;
 import com.intellij.openapi.components.Service;
 import com.intellij.openapi.components.State;
 import com.intellij.openapi.components.Storage;
-import com.intellij.openapi.extensions.PluginId;
 import com.intellij.openapi.util.Disposer;
 import com.o2.agent.plugin.engine.LlmClient;
 import com.o2.agent.plugin.engine.StandaloneCodingAgent;
@@ -19,7 +16,13 @@ import com.o2.agent.plugin.engine.WebUiAuthClient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.io.InputStream;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.Enumeration;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Service(Service.Level.APP)
 @State(
@@ -163,11 +166,41 @@ public final class AgentSettings implements PersistentStateComponent<AgentSettin
         setSavedWebSession(null);
     }
 
+    private static final Pattern PLUGIN_VERSION_PATTERN = Pattern.compile("<version>([^<]+)</version>");
+    private static volatile String cachedPluginVersion;
+
     public static String getPluginVersion() {
+        String cached = cachedPluginVersion;
+        if (cached != null) {
+            return cached;
+        }
+        String resolved = resolvePluginVersionFromDescriptor();
+        cachedPluginVersion = resolved;
+        return resolved;
+    }
+
+    private static String resolvePluginVersionFromDescriptor() {
         try {
-            IdeaPluginDescriptor descriptor = PluginManagerCore.getPlugin(PluginId.getId(PLUGIN_ID));
-            if (descriptor != null && descriptor.getVersion() != null && !descriptor.getVersion().isBlank()) {
-                return descriptor.getVersion().trim();
+            ClassLoader cl = AgentSettings.class.getClassLoader();
+            if (cl != null) {
+                Enumeration<URL> resources = cl.getResources("META-INF/plugin.xml");
+                while (resources.hasMoreElements()) {
+                    URL url = resources.nextElement();
+                    try (InputStream is = url.openStream()) {
+                        String xml = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+                        if (!xml.contains("<id>" + PLUGIN_ID + "</id>")) {
+                            continue;
+                        }
+                        Matcher m = PLUGIN_VERSION_PATTERN.matcher(xml);
+                        if (m.find()) {
+                            String v = m.group(1).trim();
+                            if (!v.isEmpty()) {
+                                return v;
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
             }
         } catch (Exception ignored) {
         }

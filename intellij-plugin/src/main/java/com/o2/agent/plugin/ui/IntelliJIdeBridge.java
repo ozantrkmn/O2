@@ -115,7 +115,7 @@ public final class IntelliJIdeBridge implements IdeWorkspaceBridge {
             return null;
         }
         try {
-            return ReadAction.compute(() -> {
+            return ReadAction.computeBlocking(() -> {
                 VirtualFile vf = LocalFileSystem.getInstance().findFileByNioFile(file);
                 if (vf == null || !vf.isValid()) {
                     return null;
@@ -187,7 +187,7 @@ public final class IntelliJIdeBridge implements IdeWorkspaceBridge {
             return List.of();
         }
         try {
-            return ReadAction.compute(() -> {
+            return ReadAction.computeBlocking(() -> {
                 List<VirtualFile> targets = new ArrayList<>();
                 if (targetFile != null) {
                     VirtualFile vf = LocalFileSystem.getInstance().findFileByNioFile(targetFile);

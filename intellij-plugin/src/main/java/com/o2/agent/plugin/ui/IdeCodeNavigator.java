@@ -97,7 +97,7 @@ public final class IdeCodeNavigator {
                             openEditorRelativePaths,
                             false);
                     if (classItem != null) {
-                        Path classFilePath = ReadAction.compute(() -> extractNioPath(classItem.item()));
+                        Path classFilePath = ReadAction.computeBlocking(() -> extractNioPath(classItem.item()));
                         if (classFilePath != null) {
                             int line = CodeReferenceNavigator.findMemberLineInFile(classFilePath, parsed.memberName());
                             if (line > 0) {
@@ -209,7 +209,7 @@ public final class IdeCodeNavigator {
             return null;
         }
 
-        return ReadAction.compute(() -> {
+        return ReadAction.computeBlocking(() -> {
             List<NavigationItem> collected = new ArrayList<>();
             FindSymbolParameters params = FindSymbolParameters.simple(project, includeLibraries);
 
