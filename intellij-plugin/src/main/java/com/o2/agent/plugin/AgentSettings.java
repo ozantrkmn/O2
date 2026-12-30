@@ -13,6 +13,8 @@ import com.intellij.openapi.components.State;
 import com.intellij.openapi.components.Storage;
 import com.intellij.openapi.extensions.PluginId;
 import com.intellij.openapi.util.Disposer;
+import com.o2.agent.plugin.engine.LlmClient;
+import com.o2.agent.plugin.engine.StandaloneCodingAgent;
 import com.o2.agent.plugin.engine.WebUiAuthClient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -33,6 +35,8 @@ public final class AgentSettings implements PersistentStateComponent<AgentSettin
     public static final String DEFAULT_BASE_URL = "https://api.openai.com/v1";
     public static final String DEFAULT_PORTAL_URL = "";
     public static final String DEFAULT_MODEL = "gpt-4o";
+    public static final String DEFAULT_REASONING_EFFORT = "";
+    public static final String DEFAULT_AGENT_MODE = "agent";
     public static final int DEFAULT_TIMEOUT_SECONDS = 1200;
     public static final int DEFAULT_CHAT_FONT_SIZE = 14;
     public static final int MIN_CHAT_FONT_SIZE = 11;
@@ -53,6 +57,8 @@ public final class AgentSettings implements PersistentStateComponent<AgentSettin
         public String signedInUserDisplay = "";
         public String defaultModel = DEFAULT_MODEL;
         public String extraModels = "";
+        public String reasoningEffort = DEFAULT_REASONING_EFFORT;
+        public String agentMode = DEFAULT_AGENT_MODE;
         public int timeoutSeconds = DEFAULT_TIMEOUT_SECONDS;
         public boolean autoApproveEdits = false;
         public boolean autoApproveCommands = false;
@@ -100,6 +106,8 @@ public final class AgentSettings implements PersistentStateComponent<AgentSettin
         if (this.state.signedInUserDisplay == null) {
             this.state.signedInUserDisplay = "";
         }
+        this.state.reasoningEffort = LlmClient.ReasoningEffort.fromValue(this.state.reasoningEffort).apiValue();
+        this.state.agentMode = StandaloneCodingAgent.AgentMode.fromValue(this.state.agentMode).id();
     }
 
     public boolean isWebBrowserMode() {

@@ -8,14 +8,17 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
@@ -45,6 +48,14 @@ public final class OpenAiClient implements LlmClient {
 
     private final Set<String> modelsWithoutNativeTools = ConcurrentHashMap.newKeySet();
     private final Set<String> modelsRequiringFlattenedToolHistory = ConcurrentHashMap.newKeySet();
+    private final Set<String> modelsWithoutReasoningEffort = ConcurrentHashMap.newKeySet();
+    private final Set<String> modelsWithoutStreaming = ConcurrentHashMap.newKeySet();
+
+    private record HttpAttemptResult(int statusCode, String errorBody, LlmResponse parsedResponse) {
+        boolean isSuccess() {
+            return statusCode >= 200 && statusCode < 300 && parsedResponse != null;
+        }
+    }
 
     public OpenAiClient(String baseUrl, String defaultModel, String apiKey, int timeoutSeconds) {
         this.baseUrl = (baseUrl == null ? "" : baseUrl.trim()).replaceAll("/+$", "");
@@ -100,10 +111,38 @@ public final class OpenAiClient implements LlmClient {
             List<JsonObject> messageHistory,
             JsonArray tools,
             BooleanSupplier isCancelled) throws Exception {
+        return complete(modelOverride, messageHistory, tools, "", StreamListener.NOOP, isCancelled);
+    }
+
+    @Override
+    public LlmResponse complete(
+            String modelOverride,
+            List<JsonObject> messageHistory,
+            JsonArray tools,
+            String reasoningEffort,
+            BooleanSupplier isCancelled) throws Exception {
+        return complete(modelOverride, messageHistory, tools, reasoningEffort, StreamListener.NOOP, isCancelled);
+    }
+
+    @Override
+    public LlmResponse complete(
+            String modelOverride,
+            List<JsonObject> messageHistory,
+            JsonArray tools,
+            String reasoningEffort,
+            StreamListener streamListener,
+            BooleanSupplier isCancelled) throws Exception {
 
         String effectiveModel = (modelOverride != null && !modelOverride.isBlank())
                 ? modelOverride.trim()
                 : this.defaultModel;
+
+        String normalizedEffort = ReasoningEffort.fromValue(reasoningEffort).apiValue();
+        boolean sendReasoningEffort = !normalizedEffort.isEmpty()
+                && !modelsWithoutReasoningEffort.contains(effectiveModel);
+        boolean wantStream = streamListener != null
+                && streamListener != StreamListener.NOOP
+                && !modelsWithoutStreaming.contains(effectiveModel);
 
         boolean hasToolHistory = containsToolHistory(messageHistory);
         boolean useFlattenedHistory = modelsRequiringFlattenedToolHistory.contains(effectiveModel);
@@ -114,15 +153,34 @@ public final class OpenAiClient implements LlmClient {
                 ? flattenToolHistory(messageHistory)
                 : messageHistory;
 
-        HttpResponse<String> response = sendWithRetries(
-                effectiveModel, outgoingMessages, sendTools ? tools : null, isCancelled);
+        HttpAttemptResult response = sendWithRetries(
+                effectiveModel, outgoingMessages, sendTools ? tools : null,
+                sendReasoningEffort ? normalizedEffort : null, wantStream, streamListener, isCancelled);
 
-        if (response.statusCode() == 403 && isRestrictedCloudViolation(response.body())) {
+        if (response.statusCode() == 403 && isRestrictedCloudViolation(response.errorBody())) {
             throw new IllegalStateException(
                     "Gateway sovereignty policy blocked model '" + effectiveModel
                             + "' for this prompt (content may contain emails, credentials, or restricted data). "
                             + "Switch to a local/on-premises model or remove sensitive values. "
-                            + "Details: " + response.body());
+                            + "Details: " + response.errorBody());
+        }
+
+        // Fallback for models/gateways that reject stream=true
+        if (wantStream && LlmStreamSupport.isStreamRejection(response.statusCode(), response.errorBody())) {
+            modelsWithoutStreaming.add(effectiveModel);
+            wantStream = false;
+            response = sendWithRetries(
+                    effectiveModel, outgoingMessages, sendTools ? tools : null,
+                    sendReasoningEffort ? normalizedEffort : null, false, streamListener, isCancelled);
+        }
+
+        // Stage 0 fallback: drop reasoning_effort if model/gateway explicitly rejects it
+        if (sendReasoningEffort && isReasoningEffortRejection(response.statusCode(), response.errorBody())) {
+            modelsWithoutReasoningEffort.add(effectiveModel);
+            sendReasoningEffort = false;
+            response = sendWithRetries(
+                    effectiveModel, outgoingMessages, sendTools ? tools : null, null,
+                    wantStream, streamListener, isCancelled);
         }
 
         // Stage 1 fallback: flatten tool_calls / role="tool" history while keeping native tools enabled
@@ -130,27 +188,55 @@ public final class OpenAiClient implements LlmClient {
             modelsRequiringFlattenedToolHistory.add(effectiveModel);
             useFlattenedHistory = true;
             outgoingMessages = flattenToolHistory(messageHistory);
-            response = sendWithRetries(effectiveModel, outgoingMessages, sendTools ? tools : null, isCancelled);
+            response = sendWithRetries(
+                    effectiveModel, outgoingMessages, sendTools ? tools : null,
+                    sendReasoningEffort ? normalizedEffort : null, wantStream, streamListener, isCancelled);
         }
 
         // Stage 2 fallback: drop native tools parameter and keep flattened history
         if (sendTools && isToolRejectionStatus(response.statusCode())
-                && !(response.statusCode() == 403 && isRestrictedCloudViolation(response.body()))) {
+                && !(response.statusCode() == 403 && isRestrictedCloudViolation(response.errorBody()))) {
             modelsWithoutNativeTools.add(effectiveModel);
             modelsRequiringFlattenedToolHistory.add(effectiveModel);
             if (!useFlattenedHistory && hasToolHistory) {
                 outgoingMessages = flattenToolHistory(messageHistory);
             }
-            response = sendWithRetries(effectiveModel, outgoingMessages, null, isCancelled);
+            response = sendWithRetries(
+                    effectiveModel, outgoingMessages, null,
+                    sendReasoningEffort ? normalizedEffort : null, wantStream, streamListener, isCancelled);
         }
 
-        int statusCode = response.statusCode();
-        if (statusCode < 200 || statusCode >= 300) {
+        // Stage 3 fallback: retry without reasoning_effort on generic 400/422 rejections
+        if (sendReasoningEffort
+                && (response.statusCode() == 400 || response.statusCode() == 422)
+                && !isRestrictedCloudViolation(response.errorBody())) {
+            HttpAttemptResult withoutEffort = sendWithRetries(
+                    effectiveModel, outgoingMessages,
+                    modelsWithoutNativeTools.contains(effectiveModel) ? null : (sendTools ? tools : null),
+                    null, wantStream, streamListener, isCancelled);
+            if (withoutEffort.isSuccess()) {
+                modelsWithoutReasoningEffort.add(effectiveModel);
+                response = withoutEffort;
+            }
+        }
+
+        if (!response.isSuccess()) {
             throw new IllegalStateException(
-                    "API request failed. HTTP " + statusCode + ": " + response.body());
+                    "API request failed. HTTP " + response.statusCode() + ": " + response.errorBody());
         }
 
-        return parseResponse(response.body());
+        return response.parsedResponse();
+    }
+
+    static boolean isReasoningEffortRejection(int status, String body) {
+        if (status != 400 && status != 422) {
+            return false;
+        }
+        if (body == null || body.isBlank()) {
+            return false;
+        }
+        String lower = body.toLowerCase(Locale.ROOT);
+        return lower.contains("reasoning_effort") || lower.contains("reasoning");
     }
 
     private boolean isToolRejectionStatus(int status) {
@@ -252,16 +338,22 @@ public final class OpenAiClient implements LlmClient {
         flattened.add(userMsg);
     }
 
-    private HttpResponse<String> sendWithRetries(
+    private HttpAttemptResult sendWithRetries(
             String effectiveModel,
             List<JsonObject> messageHistory,
             JsonArray tools,
+            String reasoningEffort,
+            boolean stream,
+            StreamListener streamListener,
             BooleanSupplier isCancelled) throws Exception {
 
         JsonObject requestBody = new JsonObject();
         requestBody.addProperty("model", effectiveModel);
         requestBody.addProperty("temperature", 0.1);
-        requestBody.addProperty("stream", false);
+        requestBody.addProperty("stream", stream);
+        if (reasoningEffort != null && !reasoningEffort.isBlank()) {
+            requestBody.addProperty("reasoning_effort", reasoningEffort);
+        }
 
         JsonArray messages = new JsonArray();
         for (JsonObject msg : messageHistory) {
@@ -279,7 +371,7 @@ public final class OpenAiClient implements LlmClient {
                 .uri(URI.create(baseUrl + "/chat/completions"))
                 .timeout(Duration.ofSeconds(timeoutSeconds))
                 .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
+                .header("Accept", stream ? "text/event-stream, application/json" : "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(requestJson));
 
         if (!apiKey.isEmpty()) {
@@ -294,6 +386,24 @@ public final class OpenAiClient implements LlmClient {
                 throw new CancellationException("Cancelled by user.");
             }
             try {
+                if (stream) {
+                    HttpResponse<InputStream> response = sendCancellableStream(request, isCancelled);
+                    int status = response.statusCode();
+                    if (status < 200 || status >= 300) {
+                        String errBody = readAndClose(response.body());
+                        if (isRetryableStatus(status) && attempt < MAX_RETRIES) {
+                            sleepCancellable(backoffMs, isCancelled);
+                            backoffMs *= 2;
+                            continue;
+                        }
+                        return new HttpAttemptResult(status, errBody, null);
+                    }
+                    String contentType = response.headers().firstValue("Content-Type").orElse("");
+                    LlmResponse parsed = LlmStreamSupport.readStreamOrJson(
+                            response.body(), contentType, streamListener, isCancelled);
+                    return new HttpAttemptResult(status, "", parsed);
+                }
+
                 HttpResponse<String> response = sendCancellable(request, isCancelled);
                 int status = response.statusCode();
                 if (isRetryableStatus(status) && attempt < MAX_RETRIES) {
@@ -301,7 +411,11 @@ public final class OpenAiClient implements LlmClient {
                     backoffMs *= 2;
                     continue;
                 }
-                return response;
+                if (status < 200 || status >= 300) {
+                    return new HttpAttemptResult(status, response.body(), null);
+                }
+                LlmResponse parsed = LlmStreamSupport.parseBufferedResponse(response.body());
+                return new HttpAttemptResult(status, "", parsed);
             } catch (IOException ex) {
                 if (attempt >= MAX_RETRIES) {
                     throw ex;
@@ -311,6 +425,43 @@ public final class OpenAiClient implements LlmClient {
             }
         }
         throw new IllegalStateException("Exhausted LLM retries.");
+    }
+
+    private HttpResponse<InputStream> sendCancellableStream(
+            HttpRequest request,
+            BooleanSupplier isCancelled) throws Exception {
+
+        CompletableFuture<HttpResponse<InputStream>> future =
+                httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream());
+
+        while (true) {
+            if (isCancelled != null && isCancelled.getAsBoolean()) {
+                future.cancel(true);
+                throw new CancellationException("Cancelled by user.");
+            }
+            try {
+                return future.get(150, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException ignored) {
+                // Keep polling cancellation
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof Exception ex) {
+                    throw ex;
+                }
+                throw new RuntimeException(cause);
+            }
+        }
+    }
+
+    private static String readAndClose(InputStream in) {
+        if (in == null) {
+            return "";
+        }
+        try (InputStream stream = in) {
+            return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException ignored) {
+            return "";
+        }
     }
 
     private HttpResponse<String> sendCancellable(
@@ -353,55 +504,6 @@ public final class OpenAiClient implements LlmClient {
 
     private boolean isRetryableStatus(int status) {
         return status == 429 || status == 500 || status == 502 || status == 503 || status == 504;
-    }
-
-    private LlmResponse parseResponse(String body) {
-        JsonObject root = JsonParser.parseString(body).getAsJsonObject();
-        JsonArray choices = root.has("choices") && root.get("choices").isJsonArray()
-                ? root.getAsJsonArray("choices")
-                : null;
-        if (choices == null || choices.isEmpty() || !choices.get(0).isJsonObject()) {
-            throw new IllegalStateException("LLM response missing choices[0]: " + body);
-        }
-        JsonObject first = choices.get(0).getAsJsonObject();
-        if (!first.has("message") || !first.get("message").isJsonObject()) {
-            throw new IllegalStateException("LLM response missing choices[0].message: " + body);
-        }
-
-        JsonObject messageNode = first.getAsJsonObject("message").deepCopy();
-        String content = getString(messageNode, "content").trim();
-
-        List<ToolCallRequest> toolCalls = new ArrayList<>();
-        JsonElement tcElem = messageNode.get("tool_calls");
-        if (tcElem != null && tcElem.isJsonArray()) {
-            for (JsonElement item : tcElem.getAsJsonArray()) {
-                if (!item.isJsonObject()) {
-                    continue;
-                }
-                JsonObject tc = item.getAsJsonObject();
-                String id = getString(tc, "id");
-                if (id.isBlank()) {
-                    id = "call_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
-                }
-                JsonObject fn = tc.has("function") && tc.get("function").isJsonObject()
-                        ? tc.getAsJsonObject("function")
-                        : new JsonObject();
-                String name = getString(fn, "name");
-                JsonElement argsElem = fn.get("arguments");
-                String argsJson = (argsElem != null && argsElem.isJsonPrimitive())
-                        ? argsElem.getAsString()
-                        : (argsElem != null && argsElem.isJsonObject() ? GSON.toJson(argsElem) : "{}");
-                if (!name.isBlank()) {
-                    toolCalls.add(new ToolCallRequest(id, name, argsJson));
-                }
-            }
-        }
-
-        if (toolCalls.isEmpty() && content.isEmpty()) {
-            throw new IllegalStateException("LLM returned an empty response with no tool calls.");
-        }
-
-        return new LlmResponse(content, toolCalls, messageNode);
     }
 
     static String getString(JsonObject obj, String key) {

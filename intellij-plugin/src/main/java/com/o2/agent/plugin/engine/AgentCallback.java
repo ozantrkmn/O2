@@ -8,6 +8,21 @@ public interface AgentCallback {
 
     void onThought(String thought);
 
+    default void onStreamStarted() {
+    }
+
+    default void onReasoningDelta(String delta) {
+    }
+
+    default void onContentDelta(String delta) {
+    }
+
+    default void onReasoningComplete(String reasoning, long durationMs) {
+    }
+
+    default void onStreamFinished() {
+    }
+
     default void onToolStarted(String toolName, String title) {
     }
 

@@ -351,6 +351,110 @@ class WebUiClientTest {
         assertEquals("{\"path\":\"README.md\"}", parsed.toolCalls().get(0).argumentsJson());
     }
 
+    @Test
+    void webUiClientSendsReasoningEffortAndFallsBackWhenRejected() throws Exception {
+        List<JsonObject> received = new java.util.ArrayList<>();
+        HttpServer server = createMockPortalServer(new AtomicBoolean(false), new AtomicBoolean(false));
+        server.removeContext("/api/chat/completions");
+        server.createContext("/api/chat/completions", exchange -> {
+            if (!isAuthorized(exchange)) {
+                sendJson(exchange, 401, "{\"detail\":\"Not authenticated\"}");
+                return;
+            }
+            String reqBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            JsonObject req = JsonParser.parseString(reqBody).getAsJsonObject();
+            received.add(req);
+            String model = OpenAiClient.getString(req, "model");
+            if ("no-reasoning".equals(model) && req.has("reasoning_effort")) {
+                sendJson(exchange, 400, "{\"detail\":\"reasoning_effort is not supported\"}");
+                return;
+            }
+            String effort = req.has("reasoning_effort") ? OpenAiClient.getString(req, "reasoning_effort") : "none";
+            sendJson(exchange, 200,
+                    "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"web-effort=" + effort + "\"}}]}");
+        });
+        server.start();
+
+        try {
+            String portalUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            WebUiAuthClient authClient = new WebUiAuthClient();
+            WebUiAuthClient.AuthSession session = authClient.verifyBrowserCapture(
+                    portalUrl,
+                    "browser-jwt-1",
+                    List.of(new WebUiAuthClient.SavedCookie("token", "browser-jwt-1", "127.0.0.1", "/", false, true)));
+            WebUiLlmClient client = new WebUiLlmClient(session, "qwen3-coder", 30);
+
+            ContextManager cm = new ContextManager();
+            List<JsonObject> msgs = List.of(cm.createMessage("user", "Check"));
+
+            LlmClient.LlmResponse rLow = client.complete("qwen3-coder", msgs, null, "low", () -> false);
+            assertEquals("web-effort=low", rLow.content());
+            assertEquals("low", OpenAiClient.getString(received.get(0), "reasoning_effort"));
+
+            LlmClient.LlmResponse rFallback = client.complete("no-reasoning", msgs, null, "high", () -> false);
+            assertEquals("web-effort=none", rFallback.content());
+            assertEquals(3, received.size());
+            assertTrue(received.get(1).has("reasoning_effort"));
+            assertFalse(received.get(2).has("reasoning_effort"));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void webUiClientStreamsSseReasoningAndContentDeltas() throws Exception {
+        HttpServer server = createMockPortalServer(new AtomicBoolean(false), new AtomicBoolean(false));
+        server.removeContext("/api/chat/completions");
+        server.createContext("/api/chat/completions", exchange -> {
+            if (!isAuthorized(exchange)) {
+                sendJson(exchange, 401, "{\"detail\":\"Not authenticated\"}");
+                return;
+            }
+            String sse = ""
+                    + "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Step 1: inspect.\"}}]}\n\n"
+                    + "data: {\"choices\":[{\"delta\":{\"content\":\"Option A \"}}]}\n\n"
+                    + "data: {\"choices\":[{\"delta\":{\"content\":\"looks best.\"}}]}\n\n"
+                    + "data: [DONE]\n\n";
+            byte[] bytes = sse.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(bytes);
+            }
+        });
+        server.start();
+
+        try {
+            String portalUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            WebUiAuthClient authClient = new WebUiAuthClient();
+            WebUiAuthClient.AuthSession session = authClient.verifyBrowserCapture(
+                    portalUrl,
+                    "browser-jwt-1",
+                    List.of(new WebUiAuthClient.SavedCookie("token", "browser-jwt-1", "127.0.0.1", "/", false, true)));
+            WebUiLlmClient client = new WebUiLlmClient(session, "muse-glimmer-1.5", 30);
+
+            StringBuilder liveReasoning = new StringBuilder();
+            StringBuilder liveContent = new StringBuilder();
+            LlmClient.StreamListener listener = new LlmClient.StreamListener() {
+                @Override public void onReasoningDelta(String delta) { liveReasoning.append(delta); }
+                @Override public void onContentDelta(String delta) { liveContent.append(delta); }
+            };
+
+            ContextManager cm = new ContextManager();
+            LlmClient.LlmResponse resp = client.complete(
+                    "muse-glimmer-1.5",
+                    List.of(cm.createMessage("user", "What are our options?")),
+                    null, "", listener, () -> false);
+
+            assertEquals("Step 1: inspect.", resp.reasoning());
+            assertEquals("Option A looks best.", resp.content());
+            assertEquals("Step 1: inspect.", liveReasoning.toString());
+            assertEquals("Option A looks best.", liveContent.toString());
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private HttpServer createMockPortalServer(
             AtomicBoolean expireChatCall,
             AtomicBoolean rejectToolRole) throws IOException {

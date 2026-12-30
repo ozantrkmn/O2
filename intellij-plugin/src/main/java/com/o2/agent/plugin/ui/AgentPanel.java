@@ -50,15 +50,18 @@ import javax.swing.AbstractAction;
 import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
+import javax.swing.ButtonGroup;
 import javax.swing.DefaultComboBoxModel;
 import javax.swing.DefaultListModel;
 import javax.swing.Icon;
 import javax.swing.JButton;
+import javax.swing.JCheckBoxMenuItem;
 import javax.swing.JComponent;
 import javax.swing.JEditorPane;
 import javax.swing.JList;
 import javax.swing.JPanel;
 import javax.swing.JPopupMenu;
+import javax.swing.JRadioButtonMenuItem;
 import javax.swing.JScrollBar;
 import javax.swing.JTextPane;
 import javax.swing.KeyStroke;
@@ -120,8 +123,10 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -188,6 +193,8 @@ public final class AgentPanel extends JPanel implements Disposable {
     private final JBScrollPane transcriptScroll;
     private RunningToolCard activeToolCard;
     private Component activeToolCardSpacer;
+    private LiveStreamCard activeStreamCard;
+    private Component activeStreamCardSpacer;
     private final JPanel approvalBanner;
     private final JBLabel approvalTitleLabel;
     private final JBTextArea approvalCommandArea;
@@ -198,10 +205,14 @@ public final class AgentPanel extends JPanel implements Disposable {
     private final JButton approveButton;
     private final JButton rejectButton;
 
-    private final JPanel attachedBar;
-    private final List<Path> attachedFiles = new ArrayList<>();
-    private final JBCheckBox autoApproveCheckBox;
-    private final JBCheckBox autoApproveCommandsCheckBox;
+    private final JButton optionsButton;
+    private final JPopupMenu optionsPopup;
+    private final Map<StandaloneCodingAgent.AgentMode, JRadioButtonMenuItem> modeMenuItems = new LinkedHashMap<>();
+    private final Map<LlmClient.ReasoningEffort, JRadioButtonMenuItem> effortMenuItems = new LinkedHashMap<>();
+    private final JCheckBoxMenuItem autoEditsMenuItem;
+    private final JCheckBoxMenuItem autoCmdsMenuItem;
+    private volatile StandaloneCodingAgent.AgentMode selectedAgentMode;
+    private volatile LlmClient.ReasoningEffort selectedReasoningEffort;
     private final RoundedPanel statusPill;
     private final JBLabel statusLabel;
     private final JBTextArea inputArea;
@@ -245,7 +256,8 @@ public final class AgentPanel extends JPanel implements Disposable {
                 projectRoot,
                 this.fileService,
                 new ContextManager(),
-                new CommandRunner(this::resolveIdeCommandEnvironment));
+                new CommandRunner(this::resolveIdeCommandEnvironment),
+                new IntelliJIdeBridge(project, projectRoot));
         this.historyStore = new ChatHistoryStore(
                 ChatHistoryStore.projectStorageDir(PathManager.getConfigDir(), projectRoot));
         this.chatFontSize = clampFontSize(AgentSettings.getInstance().getState().chatFontSize);
@@ -508,32 +520,96 @@ public final class AgentPanel extends JPanel implements Disposable {
                 JBUI.Borders.empty(8, 10, 8, 10)
         ));
 
-        attachedBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 2));
-        attachedBar.setVisible(false);
-
-        JPanel composerTop = new JPanel(new BorderLayout(0, 4));
-        composerTop.add(attachedBar, BorderLayout.NORTH);
-
-        JPanel controlsRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
-        JButton attachActiveBtn = new JButton("@ File");
-        attachActiveBtn.setToolTipText("Attach the currently open editor file to this prompt");
-        attachActiveBtn.addActionListener(e -> onAttachActiveFile());
-
         AgentSettings.State initialSettings = AgentSettings.getInstance().getState();
+        selectedAgentMode = StandaloneCodingAgent.AgentMode.fromValue(initialSettings.agentMode);
+        selectedReasoningEffort = LlmClient.ReasoningEffort.fromValue(initialSettings.reasoningEffort);
         autoApproveEdits.set(initialSettings.autoApproveEdits);
-        autoApproveCheckBox = new JBCheckBox("Auto-edits", initialSettings.autoApproveEdits);
-        autoApproveCheckBox.setToolTipText("Automatically approve file edits without asking");
-        autoApproveCheckBox.addActionListener(e -> autoApproveEdits.set(autoApproveCheckBox.isSelected()));
-
         autoApproveCommands.set(initialSettings.autoApproveCommands);
-        autoApproveCommandsCheckBox = new JBCheckBox("Auto-cmds", initialSettings.autoApproveCommands);
-        autoApproveCommandsCheckBox.setToolTipText("Automatically approve shell commands (git, powershell, mvn, etc.) without asking");
-        autoApproveCommandsCheckBox.addActionListener(e -> autoApproveCommands.set(autoApproveCommandsCheckBox.isSelected()));
 
-        controlsRow.add(attachActiveBtn);
-        controlsRow.add(autoApproveCheckBox);
-        controlsRow.add(autoApproveCommandsCheckBox);
-        composerTop.add(controlsRow, BorderLayout.SOUTH);
+        optionsPopup = new JPopupMenu();
+
+        JBLabel modeHeader = new JBLabel("Mode");
+        modeHeader.setFont(getChatSmallFont().deriveFont(Font.BOLD));
+        modeHeader.setForeground(MUTED_TEXT);
+        modeHeader.setBorder(JBUI.Borders.empty(4, 10, 2, 10));
+        optionsPopup.add(modeHeader);
+
+        ButtonGroup modeGroup = new ButtonGroup();
+        for (StandaloneCodingAgent.AgentMode mode : StandaloneCodingAgent.AgentMode.values()) {
+            JRadioButtonMenuItem item = new JRadioButtonMenuItem(mode.displayName(), mode == selectedAgentMode);
+            item.setToolTipText(mode.isReadOnly()
+                    ? "Read-only inspection and analysis (file edits and shell commands are disabled)"
+                    : "Full agent mode (can read, edit files, and run commands with approval)");
+            item.addActionListener(e -> {
+                selectedAgentMode = mode;
+                AgentSettings.getInstance().getState().agentMode = mode.id();
+                updateOptionsButtonSummary();
+            });
+            modeGroup.add(item);
+            modeMenuItems.put(mode, item);
+            optionsPopup.add(item);
+        }
+
+        optionsPopup.addSeparator();
+
+        JBLabel effortHeader = new JBLabel("Reasoning Effort");
+        effortHeader.setFont(getChatSmallFont().deriveFont(Font.BOLD));
+        effortHeader.setForeground(MUTED_TEXT);
+        effortHeader.setBorder(JBUI.Borders.empty(4, 10, 2, 10));
+        optionsPopup.add(effortHeader);
+
+        ButtonGroup effortGroup = new ButtonGroup();
+        for (LlmClient.ReasoningEffort effort : LlmClient.ReasoningEffort.values()) {
+            JRadioButtonMenuItem item = new JRadioButtonMenuItem(effort.displayName(), effort == selectedReasoningEffort);
+            item.addActionListener(e -> {
+                selectedReasoningEffort = effort;
+                AgentSettings.getInstance().getState().reasoningEffort = effort.apiValue();
+                updateOptionsButtonSummary();
+            });
+            effortGroup.add(item);
+            effortMenuItems.put(effort, item);
+            optionsPopup.add(item);
+        }
+
+        optionsPopup.addSeparator();
+
+        JBLabel autoHeader = new JBLabel("Auto-Approve");
+        autoHeader.setFont(getChatSmallFont().deriveFont(Font.BOLD));
+        autoHeader.setForeground(MUTED_TEXT);
+        autoHeader.setBorder(JBUI.Borders.empty(4, 10, 2, 10));
+        optionsPopup.add(autoHeader);
+
+        autoEditsMenuItem = new JCheckBoxMenuItem("Auto-edits (file changes)", initialSettings.autoApproveEdits);
+        autoEditsMenuItem.setToolTipText("Automatically approve file edits without asking");
+        autoEditsMenuItem.addActionListener(e -> {
+            autoApproveEdits.set(autoEditsMenuItem.isSelected());
+            updateOptionsButtonSummary();
+        });
+        optionsPopup.add(autoEditsMenuItem);
+
+        autoCmdsMenuItem = new JCheckBoxMenuItem("Auto-cmds (shell commands)", initialSettings.autoApproveCommands);
+        autoCmdsMenuItem.setToolTipText("Automatically approve shell commands (git, powershell, mvn, etc.) without asking");
+        autoCmdsMenuItem.addActionListener(e -> {
+            autoApproveCommands.set(autoCmdsMenuItem.isSelected());
+            updateOptionsButtonSummary();
+        });
+        optionsPopup.add(autoCmdsMenuItem);
+
+        optionsButton = new JButton();
+        optionsButton.setFocusable(false);
+        optionsButton.setFont(getChatSmallFont());
+        optionsButton.addActionListener(e -> {
+            if (optionsPopup.isVisible()) {
+                optionsPopup.setVisible(false);
+                return;
+            }
+            Dimension pref = optionsPopup.getPreferredSize();
+            optionsPopup.show(optionsButton, 0, -pref.height - JBUI.scale(2));
+        });
+        updateOptionsButtonSummary();
+
+        JPanel controlsRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
+        controlsRow.add(optionsButton);
 
         inputArea = new JBTextArea(3, 20);
         inputArea.setLineWrap(true);
@@ -667,7 +743,7 @@ public final class AgentPanel extends JPanel implements Disposable {
         inputRow.add(inputScroll, BorderLayout.CENTER);
         inputRow.add(sendOrStopButton, BorderLayout.EAST);
 
-        composer.add(composerTop, BorderLayout.NORTH);
+        composer.add(controlsRow, BorderLayout.NORTH);
         composer.add(inputRow, BorderLayout.CENTER);
         bottomContainer.add(composer);
 
@@ -813,10 +889,9 @@ public final class AgentPanel extends JPanel implements Disposable {
 
     private void startFreshSession() {
         clearActiveToolCard();
+        clearActiveStreamCard();
         currentSession = ChatHistoryStore.ChatSession.createNew(getSelectedModel());
         agent.reset();
-        attachedFiles.clear();
-        refreshAttachedBar();
         transcriptPanel.removeAll();
         addWelcomeCard();
         transcriptPanel.revalidate();
@@ -834,11 +909,10 @@ public final class AgentPanel extends JPanel implements Disposable {
         }
         hideApprovalBanner();
         clearActiveToolCard();
+        clearActiveStreamCard();
         hideMentionPopup();
         currentSession = session;
         agent.restoreState(session.llmMessages, session.readFiles);
-        attachedFiles.clear();
-        refreshAttachedBar();
 
         if (session.model != null && !session.model.isBlank()) {
             modelCombo.setSelectedItem(session.model);
@@ -864,7 +938,13 @@ public final class AgentPanel extends JPanel implements Disposable {
         switch (item.kind()) {
             case USER -> addMessageCard("You", item.text(), USER_BG, USER_ACCENT, false);
             case ASSISTANT -> addMessageCard("O2", item.text(), ASSISTANT_BG, ACCENT_BLUE, true);
-            case THOUGHT -> addThoughtNote(item.text());
+            case THOUGHT -> {
+                if (item.title() != null && !item.title().isBlank()) {
+                    addReasoningCard(item.title(), item.text());
+                } else {
+                    addThoughtNote(item.text());
+                }
+            }
             case TOOL -> addToolCard(item.title(), item.text(), item.success());
             case ERROR -> addErrorCard(item.text());
         }
@@ -1283,42 +1363,9 @@ public final class AgentPanel extends JPanel implements Disposable {
         }
         hideApprovalBanner();
         clearActiveToolCard();
+        clearActiveStreamCard();
         hideMentionPopup();
         startFreshSession();
-    }
-
-    private void onAttachActiveFile() {
-        VirtualFile[] selected = FileEditorManager.getInstance(project).getSelectedFiles();
-        if (selected.length == 0) {
-            setStatusMessage("No active editor file");
-            return;
-        }
-        Path p = Path.of(selected[0].getPath()).toAbsolutePath().normalize();
-        if (!p.startsWith(projectRoot)) {
-            setStatusMessage("Active file is outside project");
-            return;
-        }
-        if (!attachedFiles.contains(p)) {
-            attachedFiles.add(p);
-            refreshAttachedBar();
-        }
-    }
-
-    private void refreshAttachedBar() {
-        attachedBar.removeAll();
-        for (Path file : new ArrayList<>(attachedFiles)) {
-            String rel = projectRoot.relativize(file).toString().replace('\\', '/');
-            JButton chip = new JButton("@ " + rel + "  ×");
-            chip.putClientProperty("JButton.buttonType", "roundRect");
-            chip.addActionListener(e -> {
-                attachedFiles.remove(file);
-                refreshAttachedBar();
-            });
-            attachedBar.add(chip);
-        }
-        attachedBar.setVisible(!attachedFiles.isEmpty());
-        attachedBar.revalidate();
-        attachedBar.repaint();
     }
 
     private void onSendPrompt() {
@@ -1347,19 +1394,8 @@ public final class AgentPanel extends JPanel implements Disposable {
             return;
         }
 
-        List<Path> turnAttachments = new ArrayList<>(attachedFiles);
-        StringBuilder userDisplay = new StringBuilder(prompt);
-        if (!turnAttachments.isEmpty()) {
-            userDisplay.append("\n\nAttached:");
-            for (Path p : turnAttachments) {
-                userDisplay.append(" @").append(projectRoot.relativize(p).toString().replace('\\', '/'));
-            }
-        }
-
         inputArea.setText("");
         hideMentionPopup();
-        attachedFiles.clear();
-        refreshAttachedBar();
 
         if (currentSession == null) {
             currentSession = ChatHistoryStore.ChatSession.createNew(selectedModel);
@@ -1373,12 +1409,13 @@ public final class AgentPanel extends JPanel implements Disposable {
             transcriptPanel.removeAll();
         }
 
-        String displayStr = userDisplay.toString();
-        addMessageCard("You", displayStr, USER_BG, USER_ACCENT, false);
+        addMessageCard("You", prompt, USER_BG, USER_ACCENT, false);
         scrollToBottom();
-        recordAndPersist(ChatHistoryStore.ItemKind.USER, "You", displayStr, true);
+        recordAndPersist(ChatHistoryStore.ItemKind.USER, "You", prompt, true);
 
         String effectiveModel = selectedModel;
+        String effectiveEffort = getSelectedReasoningEffort().apiValue();
+        StandaloneCodingAgent.AgentMode effectiveMode = getSelectedAgentMode();
 
         long turnId = activeTurnId.incrementAndGet();
         running.set(true);
@@ -1387,12 +1424,13 @@ public final class AgentPanel extends JPanel implements Disposable {
 
         ApplicationManager.getApplication().executeOnPooledThread(() -> {
             try {
-                agent.runTurn(client, effectiveModel, prompt, turnAttachments, new UiAgentCallback(turnId));
+                agent.runTurn(client, effectiveModel, prompt, Collections.emptyList(), effectiveEffort, effectiveMode, new UiAgentCallback(turnId));
             } finally {
                 SwingUtilities.invokeLater(() -> {
                     if (activeTurnId.get() == turnId) {
                         running.set(false);
                         clearActiveToolCard();
+                        clearActiveStreamCard();
                         hideApprovalBanner();
                         updateRunningUi(false);
                         persistCurrentSessionAsync();
@@ -1673,6 +1711,47 @@ public final class AgentPanel extends JPanel implements Disposable {
         return item != null ? item.toString().trim() : "";
     }
 
+    private StandaloneCodingAgent.AgentMode getSelectedAgentMode() {
+        StandaloneCodingAgent.AgentMode mode = selectedAgentMode;
+        return mode != null ? mode : StandaloneCodingAgent.AgentMode.AGENT;
+    }
+
+    private LlmClient.ReasoningEffort getSelectedReasoningEffort() {
+        LlmClient.ReasoningEffort effort = selectedReasoningEffort;
+        return effort != null ? effort : LlmClient.ReasoningEffort.DEFAULT;
+    }
+
+    private void updateOptionsButtonSummary() {
+        StandaloneCodingAgent.AgentMode mode = getSelectedAgentMode();
+        LlmClient.ReasoningEffort effort = getSelectedReasoningEffort();
+        boolean readOnly = mode.isReadOnly();
+        boolean edits = autoApproveEdits.get();
+        boolean cmds = autoApproveCommands.get();
+
+        autoEditsMenuItem.setEnabled(!readOnly);
+        autoCmdsMenuItem.setEnabled(!readOnly);
+
+        StringBuilder label = new StringBuilder(mode.displayName())
+                .append(" · ")
+                .append(effort.compactLabel());
+        if (!readOnly && edits) {
+            label.append(" · Auto-edits");
+        }
+        if (!readOnly && cmds) {
+            label.append(" · Auto-cmds");
+        }
+        label.append(" ▾");
+        optionsButton.setText(label.toString());
+        optionsButton.setToolTipText(
+                "Mode: " + mode.displayName()
+                        + " | Reasoning effort: " + effort.displayName()
+                        + (readOnly
+                                ? " | File edits & shell commands disabled"
+                                : " | Auto-edits: " + (edits ? "On" : "Off")
+                                        + " | Auto-cmds: " + (cmds ? "On" : "Off"))
+                        + " (click to change)");
+    }
+
     private void addMessageCard(String sender, String text, Color bg, Color accent, boolean showCopy) {
         boolean isUser = "You".equals(sender);
         Color borderColor = isUser ? USER_BORDER : CARD_BORDER;
@@ -1722,6 +1801,60 @@ public final class AgentPanel extends JPanel implements Disposable {
         area.setForeground(MUTED_TEXT);
         area.setFont(getChatBodyFont(Font.PLAIN).deriveFont((float) Math.max(11, chatFontSize - 1)));
         card.add(area, BorderLayout.CENTER);
+        appendCard(card);
+    }
+
+    private void addReasoningCard(String title, String reasoning) {
+        if (reasoning == null || reasoning.isBlank()) {
+            return;
+        }
+        String displayTitle = (title == null || title.isBlank()) ? "Reasoning" : title;
+        RoundedPanel card = new RoundedPanel(new BorderLayout(0, 4), THOUGHT_BG, CARD_BORDER, 8);
+        card.setBorder(JBUI.Borders.empty(7, 10));
+        card.setAlignmentX(Component.LEFT_ALIGNMENT);
+
+        JPanel header = new JPanel(new BorderLayout(6, 0));
+        header.setOpaque(false);
+
+        JBLabel titleLbl = new JBLabel("▸ " + displayTitle);
+        titleLbl.setFont(getChatSmallFont().deriveFont(Font.BOLD));
+        titleLbl.setForeground(MUTED_TEXT);
+        header.add(titleLbl, BorderLayout.CENTER);
+
+        JBLabel toggleLbl = new JBLabel("Show");
+        toggleLbl.setFont(getChatSmallFont());
+        toggleLbl.setForeground(MUTED_TEXT);
+        header.add(toggleLbl, BorderLayout.EAST);
+        header.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        header.setToolTipText("Click to expand or collapse model reasoning");
+
+        JPanel bodyWrap = new JPanel(new BorderLayout());
+        bodyWrap.setOpaque(false);
+        bodyWrap.setBorder(new CompoundBorder(
+                BorderFactory.createMatteBorder(1, 0, 0, 0, CARD_BORDER),
+                JBUI.Borders.empty(6, 2, 2, 2)
+        ));
+        JBTextArea area = createReadOnlyArea(reasoning, THOUGHT_BG, false);
+        area.setForeground(MUTED_TEXT);
+        area.setFont(getChatBodyFont(Font.PLAIN).deriveFont((float) Math.max(11, chatFontSize - 1)));
+        bodyWrap.add(area, BorderLayout.CENTER);
+        bodyWrap.setVisible(false);
+
+        header.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                boolean next = !bodyWrap.isVisible();
+                bodyWrap.setVisible(next);
+                titleLbl.setText((next ? "▾ " : "▸ ") + displayTitle);
+                toggleLbl.setText(next ? "Hide" : "Show");
+                card.revalidate();
+                card.repaint();
+                transcriptPanel.revalidate();
+            }
+        });
+
+        card.add(header, BorderLayout.NORTH);
+        card.add(bodyWrap, BorderLayout.CENTER);
         appendCard(card);
     }
 
@@ -1849,14 +1982,17 @@ public final class AgentPanel extends JPanel implements Disposable {
         cancelled.set(false);
         updateRunningUi(true);
 
+        String effectiveEffort = getSelectedReasoningEffort().apiValue();
+        StandaloneCodingAgent.AgentMode effectiveMode = getSelectedAgentMode();
         ApplicationManager.getApplication().executeOnPooledThread(() -> {
             try {
-                agent.retryCurrentTurn(client, onPremModel, new UiAgentCallback(turnId));
+                agent.retryCurrentTurn(client, onPremModel, effectiveEffort, effectiveMode, new UiAgentCallback(turnId));
             } finally {
                 SwingUtilities.invokeLater(() -> {
                     if (activeTurnId.get() == turnId) {
                         running.set(false);
                         clearActiveToolCard();
+                        clearActiveStreamCard();
                         hideApprovalBanner();
                         updateRunningUi(false);
                         persistCurrentSessionAsync();
@@ -2531,10 +2667,21 @@ public final class AgentPanel extends JPanel implements Disposable {
 
     private void syncSettingsToUi() {
         AgentSettings.State s = AgentSettings.getInstance().getState();
+        selectedAgentMode = StandaloneCodingAgent.AgentMode.fromValue(s.agentMode);
+        JRadioButtonMenuItem selectedModeItem = modeMenuItems.get(selectedAgentMode);
+        if (selectedModeItem != null) {
+            selectedModeItem.setSelected(true);
+        }
+        selectedReasoningEffort = LlmClient.ReasoningEffort.fromValue(s.reasoningEffort);
+        JRadioButtonMenuItem selectedItem = effortMenuItems.get(selectedReasoningEffort);
+        if (selectedItem != null) {
+            selectedItem.setSelected(true);
+        }
         autoApproveEdits.set(s.autoApproveEdits);
-        autoApproveCheckBox.setSelected(s.autoApproveEdits);
+        autoEditsMenuItem.setSelected(s.autoApproveEdits);
         autoApproveCommands.set(s.autoApproveCommands);
-        autoApproveCommandsCheckBox.setSelected(s.autoApproveCommands);
+        autoCmdsMenuItem.setSelected(s.autoApproveCommands);
+        updateOptionsButtonSummary();
 
         int configuredSize = clampFontSize(s.chatFontSize);
         if (configuredSize != chatFontSize) {
@@ -2545,6 +2692,7 @@ public final class AgentPanel extends JPanel implements Disposable {
 
     private void applyTypographyUpdates() {
         inputArea.setFont(getChatBodyFont(Font.PLAIN));
+        optionsButton.setFont(getChatSmallFont());
         approvalTitleLabel.setFont(getChatBodyFont(Font.BOLD));
         approvalCommandArea.setFont(getMonoFont());
         approvalReasonLabel.setFont(getChatSmallFont());
@@ -2554,6 +2702,7 @@ public final class AgentPanel extends JPanel implements Disposable {
 
         // Re-render current transcript with updated font size
         clearActiveToolCard();
+        clearActiveStreamCard();
         transcriptPanel.removeAll();
         if (currentSession == null || currentSession.transcript.isEmpty()) {
             addWelcomeCard();
@@ -2618,6 +2767,45 @@ public final class AgentPanel extends JPanel implements Disposable {
         }
     }
 
+    private LiveStreamCard ensureActiveStreamCard() {
+        if (activeStreamCard == null) {
+            boolean shouldScroll = isNearBottom();
+            LiveStreamCard card = new LiveStreamCard();
+            Component spacer = Box.createVerticalStrut(10);
+            activeStreamCard = card;
+            activeStreamCardSpacer = spacer;
+            transcriptPanel.add(card);
+            transcriptPanel.add(spacer);
+            transcriptPanel.revalidate();
+            transcriptPanel.repaint();
+            if (shouldScroll) {
+                scrollToBottom();
+            }
+        }
+        return activeStreamCard;
+    }
+
+    private void clearActiveStreamCard() {
+        Runnable clear = () -> {
+            if (activeStreamCard != null) {
+                activeStreamCard.stopTimer();
+                transcriptPanel.remove(activeStreamCard);
+                activeStreamCard = null;
+            }
+            if (activeStreamCardSpacer != null) {
+                transcriptPanel.remove(activeStreamCardSpacer);
+                activeStreamCardSpacer = null;
+            }
+            transcriptPanel.revalidate();
+            transcriptPanel.repaint();
+        };
+        if (SwingUtilities.isEventDispatchThread()) {
+            clear.run();
+        } else {
+            SwingUtilities.invokeLater(clear);
+        }
+    }
+
     private void appendCard(Component comp) {
         boolean shouldScroll = isNearBottom();
         transcriptPanel.add(comp);
@@ -2639,10 +2827,12 @@ public final class AgentPanel extends JPanel implements Disposable {
         if (approved && SwingUtilities.isEventDispatchThread() && approvalAutoApproveCheckBox.isSelected()) {
             if (kind == ApprovalKind.COMMAND) {
                 autoApproveCommands.set(true);
-                autoApproveCommandsCheckBox.setSelected(true);
+                autoCmdsMenuItem.setSelected(true);
+                updateOptionsButtonSummary();
             } else if (kind == ApprovalKind.FILE_EDIT) {
                 autoApproveEdits.set(true);
-                autoApproveCheckBox.setSelected(true);
+                autoEditsMenuItem.setSelected(true);
+                updateOptionsButtonSummary();
             }
         }
 
@@ -2848,12 +3038,179 @@ public final class AgentPanel extends JPanel implements Disposable {
         }
     }
 
+    private final class LiveStreamCard extends RoundedPanel {
+        private static final int MAX_LIVE_REASONING_CHARS = 12_000;
+
+        private final long startedAtMs;
+        private final Timer elapsedTimer;
+
+        private final JPanel reasoningSection;
+        private final JBLabel reasoningHeaderLabel;
+        private final JBLabel reasoningToggleLabel;
+        private final JBTextArea reasoningArea;
+        private final JBScrollPane reasoningScroll;
+        private final StringBuilder reasoningBuffer = new StringBuilder();
+        private boolean reasoningCollapsedByUser = false;
+        private boolean reasoningFinished = false;
+
+        private final JPanel contentSection;
+        private final JBTextArea contentArea;
+        private final StringBuilder contentBuffer = new StringBuilder();
+
+        LiveStreamCard() {
+            super(new BorderLayout(0, 6), ASSISTANT_BG, CARD_BORDER, 10);
+            this.startedAtMs = System.currentTimeMillis();
+            setBorder(JBUI.Borders.empty(10, 12));
+            setAlignmentX(Component.LEFT_ALIGNMENT);
+
+            // Live reasoning section (shown once reasoning tokens arrive)
+            reasoningSection = new JPanel(new BorderLayout(0, 4));
+            reasoningSection.setOpaque(false);
+            reasoningSection.setVisible(false);
+
+            JPanel reasoningHeader = new JPanel(new BorderLayout(6, 0));
+            reasoningHeader.setOpaque(false);
+            reasoningHeader.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            reasoningHeader.setToolTipText("Click to hide or show live reasoning");
+
+            reasoningHeaderLabel = new JBLabel("Thinking · 0s", AnimatedIcon.Default.INSTANCE, JBLabel.LEFT);
+            reasoningHeaderLabel.setFont(getChatSmallFont().deriveFont(Font.BOLD));
+            reasoningHeaderLabel.setForeground(MUTED_TEXT);
+
+            reasoningToggleLabel = new JBLabel("▾ Hide");
+            reasoningToggleLabel.setFont(getChatSmallFont());
+            reasoningToggleLabel.setForeground(MUTED_TEXT);
+
+            reasoningHeader.add(reasoningHeaderLabel, BorderLayout.CENTER);
+            reasoningHeader.add(reasoningToggleLabel, BorderLayout.EAST);
+
+            reasoningArea = new JBTextArea();
+            reasoningArea.setEditable(false);
+            reasoningArea.setLineWrap(true);
+            reasoningArea.setWrapStyleWord(true);
+            reasoningArea.setFont(getChatBodyFont(Font.PLAIN).deriveFont((float) Math.max(11, chatFontSize - 1)));
+            reasoningArea.setBackground(THOUGHT_BG);
+            reasoningArea.setForeground(MUTED_TEXT);
+            reasoningArea.setBorder(JBUI.Borders.empty(6, 8));
+
+            reasoningScroll = new JBScrollPane(
+                    reasoningArea,
+                    ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+                    ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+            );
+            reasoningScroll.setBorder(BorderFactory.createLineBorder(CARD_BORDER));
+            reasoningScroll.setPreferredSize(new Dimension(240, JBUI.scale(96)));
+            reasoningScroll.setMaximumSize(new Dimension(Integer.MAX_VALUE, JBUI.scale(130)));
+
+            reasoningHeader.addMouseListener(new MouseAdapter() {
+                @Override
+                public void mouseClicked(MouseEvent e) {
+                    boolean next = !reasoningScroll.isVisible();
+                    reasoningCollapsedByUser = !next;
+                    reasoningScroll.setVisible(next);
+                    reasoningToggleLabel.setText(next ? "▾ Hide" : "▸ Show");
+                    revalidate();
+                    transcriptPanel.revalidate();
+                }
+            });
+
+            reasoningSection.add(reasoningHeader, BorderLayout.NORTH);
+            reasoningSection.add(reasoningScroll, BorderLayout.CENTER);
+
+            // Live assistant content section (shown once visible text tokens arrive)
+            contentSection = new JPanel(new BorderLayout(0, 6));
+            contentSection.setOpaque(false);
+            contentSection.setVisible(false);
+
+            JBLabel senderLabel = new JBLabel("O2", AnimatedIcon.Default.INSTANCE, JBLabel.LEFT);
+            senderLabel.setFont(getChatSmallFont().deriveFont(Font.BOLD));
+            senderLabel.setForeground(ACCENT_BLUE);
+
+            contentArea = new JBTextArea();
+            contentArea.setEditable(false);
+            contentArea.setLineWrap(true);
+            contentArea.setWrapStyleWord(true);
+            contentArea.setFont(getChatBodyFont(Font.PLAIN));
+            contentArea.setBackground(ASSISTANT_BG);
+            contentArea.setForeground(UIUtil.getLabelForeground());
+            contentArea.setBorder(JBUI.Borders.empty());
+
+            contentSection.add(senderLabel, BorderLayout.NORTH);
+            contentSection.add(contentArea, BorderLayout.CENTER);
+
+            add(reasoningSection, BorderLayout.NORTH);
+            add(contentSection, BorderLayout.CENTER);
+
+            elapsedTimer = new Timer(1000, e -> {
+                if (!reasoningFinished && reasoningSection.isVisible()) {
+                    long sec = Math.max(0L, (System.currentTimeMillis() - startedAtMs) / 1000L);
+                    reasoningHeaderLabel.setText("Thinking · " + sec + "s");
+                }
+            });
+            elapsedTimer.setRepeats(true);
+            elapsedTimer.start();
+        }
+
+        void appendReasoning(String chunk) {
+            if (chunk == null || chunk.isEmpty()) {
+                return;
+            }
+            reasoningBuffer.append(chunk);
+            if (reasoningBuffer.length() > MAX_LIVE_REASONING_CHARS) {
+                reasoningBuffer.delete(0, reasoningBuffer.length() - MAX_LIVE_REASONING_CHARS);
+            }
+            boolean revealed = !reasoningSection.isVisible();
+            if (revealed) {
+                reasoningSection.setVisible(true);
+            }
+            reasoningArea.setText(reasoningBuffer.toString());
+            reasoningArea.setCaretPosition(reasoningArea.getDocument().getLength());
+            if (revealed) {
+                revalidate();
+                transcriptPanel.revalidate();
+            }
+        }
+
+        void appendContent(String chunk) {
+            if (chunk == null || chunk.isEmpty()) {
+                return;
+            }
+            boolean needsRevalidate = false;
+            if (reasoningSection.isVisible() && !reasoningFinished) {
+                reasoningFinished = true;
+                long sec = Math.max(1L, (System.currentTimeMillis() - startedAtMs) / 1000L);
+                reasoningHeaderLabel.setIcon(null);
+                reasoningHeaderLabel.setText("▸ Thought · " + sec + "s");
+                if (!reasoningCollapsedByUser) {
+                    reasoningScroll.setVisible(false);
+                    reasoningToggleLabel.setText("▸ Show");
+                    needsRevalidate = true;
+                }
+            }
+            if (!contentSection.isVisible()) {
+                contentSection.setVisible(true);
+                needsRevalidate = true;
+            }
+            contentBuffer.append(chunk);
+            contentArea.setText(contentBuffer.toString());
+            if (needsRevalidate) {
+                revalidate();
+            }
+            transcriptPanel.revalidate();
+        }
+
+        void stopTimer() {
+            elapsedTimer.stop();
+        }
+    }
+
     @Override
     public void dispose() {
         sessionKeepAliveTimer.stop();
         activeTurnId.incrementAndGet();
         cancelled.set(true);
         clearActiveToolCard();
+        clearActiveStreamCard();
         resolveApproval(false);
     }
 
@@ -2863,6 +3220,10 @@ public final class AgentPanel extends JPanel implements Disposable {
         private final Object outputLock = new Object();
         private final StringBuilder pendingOutput = new StringBuilder();
         private final AtomicBoolean outputFlushScheduled = new AtomicBoolean(false);
+        private final Object streamLock = new Object();
+        private final StringBuilder pendingReasoning = new StringBuilder();
+        private final StringBuilder pendingContent = new StringBuilder();
+        private final AtomicBoolean streamFlushScheduled = new AtomicBoolean(false);
 
         private UiAgentCallback(long turnId) {
             this.turnId = turnId;
@@ -2887,6 +3248,96 @@ public final class AgentPanel extends JPanel implements Disposable {
                 if (!isStale()) {
                     addThoughtNote(thought);
                     recordAndPersist(ChatHistoryStore.ItemKind.THOUGHT, "", thought, true);
+                }
+            });
+        }
+
+        @Override
+        public void onStreamStarted() {
+            synchronized (streamLock) {
+                pendingReasoning.setLength(0);
+                pendingContent.setLength(0);
+            }
+        }
+
+        @Override
+        public void onReasoningDelta(String delta) {
+            if (delta == null || delta.isEmpty() || isStale()) {
+                return;
+            }
+            synchronized (streamLock) {
+                pendingReasoning.append(delta);
+            }
+            scheduleStreamFlush();
+        }
+
+        @Override
+        public void onContentDelta(String delta) {
+            if (delta == null || delta.isEmpty() || isStale()) {
+                return;
+            }
+            synchronized (streamLock) {
+                pendingContent.append(delta);
+            }
+            scheduleStreamFlush();
+        }
+
+        private void scheduleStreamFlush() {
+            if (streamFlushScheduled.compareAndSet(false, true)) {
+                SwingUtilities.invokeLater(() -> {
+                    streamFlushScheduled.set(false);
+                    String rBatch;
+                    String cBatch;
+                    synchronized (streamLock) {
+                        rBatch = pendingReasoning.toString();
+                        cBatch = pendingContent.toString();
+                        pendingReasoning.setLength(0);
+                        pendingContent.setLength(0);
+                    }
+                    if (isStale() || (rBatch.isEmpty() && cBatch.isEmpty())) {
+                        return;
+                    }
+                    boolean shouldScroll = isNearBottom();
+                    LiveStreamCard card = ensureActiveStreamCard();
+                    if (!rBatch.isEmpty()) {
+                        card.appendReasoning(rBatch);
+                    }
+                    if (!cBatch.isEmpty()) {
+                        card.appendContent(cBatch);
+                    }
+                    if (shouldScroll) {
+                        scrollToBottom();
+                    }
+                });
+            }
+        }
+
+        @Override
+        public void onReasoningComplete(String reasoning, long durationMs) {
+            if (reasoning == null || reasoning.isBlank()) {
+                return;
+            }
+            String title = durationMs >= 1000L
+                    ? "Reasoning (" + (durationMs / 1000L) + "s)"
+                    : "Reasoning";
+            SwingUtilities.invokeLater(() -> {
+                if (!isStale()) {
+                    clearActiveStreamCard();
+                    addReasoningCard(title, reasoning);
+                    recordAndPersist(ChatHistoryStore.ItemKind.THOUGHT, title, reasoning, true);
+                }
+            });
+        }
+
+        @Override
+        public void onStreamFinished() {
+            synchronized (streamLock) {
+                pendingReasoning.setLength(0);
+                pendingContent.setLength(0);
+            }
+            SwingUtilities.invokeLater(() -> {
+                if (!isStale()) {
+                    clearActiveStreamCard();
                 }
             });
         }

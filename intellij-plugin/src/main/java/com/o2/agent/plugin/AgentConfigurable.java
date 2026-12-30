@@ -12,6 +12,7 @@ import com.intellij.ui.components.JBPasswordField;
 import com.intellij.ui.components.JBTextField;
 import com.intellij.util.ui.FormBuilder;
 import com.intellij.util.ui.JBUI;
+import com.o2.agent.plugin.engine.LlmClient;
 import com.o2.agent.plugin.engine.OpenAiClient;
 import com.o2.agent.plugin.engine.WebUiAuthClient;
 import com.o2.agent.plugin.engine.WebUiLlmClient;
@@ -52,6 +53,7 @@ public final class AgentConfigurable implements SearchableConfigurable {
     // Shared fields
     private ComboBox<String> defaultModelCombo;
     private JBTextField extraModelsField;
+    private ComboBox<LlmClient.ReasoningEffort> reasoningEffortCombo;
     private JBIntSpinner timeoutSpinner;
     private JBIntSpinner chatFontSizeSpinner;
     private JBCheckBox autoApproveEditsCheckBox;
@@ -134,6 +136,8 @@ public final class AgentConfigurable implements SearchableConfigurable {
         defaultModelCombo.setEditable(true);
         extraModelsField = new JBTextField();
         extraModelsField.getEmptyText().setText("Optional comma-separated extra models (e.g. model-a,model-b)");
+        reasoningEffortCombo = new ComboBox<>(new DefaultComboBoxModel<>(LlmClient.ReasoningEffort.values()));
+        reasoningEffortCombo.setToolTipText("Reasoning effort sent to models that support it (Default omits reasoning_effort)");
         timeoutSpinner = new JBIntSpinner(AgentSettings.DEFAULT_TIMEOUT_SECONDS, 30, 3600, 30);
         chatFontSizeSpinner = new JBIntSpinner(
                 AgentSettings.DEFAULT_CHAT_FONT_SIZE,
@@ -154,6 +158,7 @@ public final class AgentConfigurable implements SearchableConfigurable {
                 .addSeparator(8)
                 .addLabeledComponent(new JBLabel("Default model:"), defaultModelCombo, 1, false)
                 .addLabeledComponent(new JBLabel("Extra models:"), extraModelsField, 1, false)
+                .addLabeledComponent(new JBLabel("Reasoning effort:"), reasoningEffortCombo, 1, false)
                 .addLabeledComponent(new JBLabel("Timeout (seconds):"), timeoutSpinner, 1, false)
                 .addLabeledComponent(new JBLabel("Chat font size (pt):"), chatFontSizeSpinner, 1, false)
                 .addComponent(autoApproveEditsCheckBox, 6)
@@ -184,6 +189,7 @@ public final class AgentConfigurable implements SearchableConfigurable {
                 || !Objects.equals(savedPortal, currentPortal)
                 || !Objects.equals(s.defaultModel, getSelectedModel())
                 || !Objects.equals(s.extraModels, extraModelsField.getText().trim())
+                || !Objects.equals(LlmClient.ReasoningEffort.fromValue(s.reasoningEffort).apiValue(), getSelectedReasoningEffort().apiValue())
                 || s.timeoutSeconds != timeoutSpinner.getNumber()
                 || s.chatFontSize != chatFontSizeSpinner.getNumber()
                 || s.autoApproveEdits != autoApproveEditsCheckBox.isSelected()
@@ -221,6 +227,7 @@ public final class AgentConfigurable implements SearchableConfigurable {
         s.portalUrl = portalUrl;
         s.defaultModel = model;
         s.extraModels = extraModelsField.getText().trim();
+        s.reasoningEffort = getSelectedReasoningEffort().apiValue();
         s.timeoutSeconds = timeoutSpinner.getNumber();
         s.chatFontSize = chatFontSizeSpinner.getNumber();
         s.autoApproveEdits = autoApproveEditsCheckBox.isSelected();
@@ -248,6 +255,7 @@ public final class AgentConfigurable implements SearchableConfigurable {
         portalUrlField.setText(s.portalUrl != null ? s.portalUrl : "");
         setSelectedModel(s.defaultModel != null ? s.defaultModel : AgentSettings.DEFAULT_MODEL);
         extraModelsField.setText(s.extraModels != null ? s.extraModels : "");
+        reasoningEffortCombo.setSelectedItem(LlmClient.ReasoningEffort.fromValue(s.reasoningEffort));
         timeoutSpinner.setNumber(s.timeoutSeconds > 0 ? s.timeoutSeconds : AgentSettings.DEFAULT_TIMEOUT_SECONDS);
         int fontSize = s.chatFontSize >= AgentSettings.MIN_CHAT_FONT_SIZE && s.chatFontSize <= AgentSettings.MAX_CHAT_FONT_SIZE
                 ? s.chatFontSize
@@ -415,5 +423,10 @@ public final class AgentConfigurable implements SearchableConfigurable {
     private void setSelectedModel(String model) {
         defaultModelCombo.setSelectedItem(model);
         defaultModelCombo.getEditor().setItem(model);
+    }
+
+    private LlmClient.ReasoningEffort getSelectedReasoningEffort() {
+        Object item = reasoningEffortCombo.getSelectedItem();
+        return item instanceof LlmClient.ReasoningEffort effort ? effort : LlmClient.ReasoningEffort.DEFAULT;
     }
 }
