@@ -939,9 +939,7 @@ public final class AgentPanel extends JPanel implements Disposable {
             case USER -> addMessageCard("You", item.text(), USER_BG, USER_ACCENT, false);
             case ASSISTANT -> addMessageCard("O2", item.text(), ASSISTANT_BG, ACCENT_BLUE, true);
             case THOUGHT -> {
-                if (item.title() != null && !item.title().isBlank()) {
-                    addReasoningCard(item.title(), item.text());
-                } else {
+                if (item.title() == null || item.title().isBlank()) {
                     addThoughtNote(item.text());
                 }
             }
@@ -1801,60 +1799,6 @@ public final class AgentPanel extends JPanel implements Disposable {
         area.setForeground(MUTED_TEXT);
         area.setFont(getChatBodyFont(Font.PLAIN).deriveFont((float) Math.max(11, chatFontSize - 1)));
         card.add(area, BorderLayout.CENTER);
-        appendCard(card);
-    }
-
-    private void addReasoningCard(String title, String reasoning) {
-        if (reasoning == null || reasoning.isBlank()) {
-            return;
-        }
-        String displayTitle = (title == null || title.isBlank()) ? "Reasoning" : title;
-        RoundedPanel card = new RoundedPanel(new BorderLayout(0, 4), THOUGHT_BG, CARD_BORDER, 8);
-        card.setBorder(JBUI.Borders.empty(7, 10));
-        card.setAlignmentX(Component.LEFT_ALIGNMENT);
-
-        JPanel header = new JPanel(new BorderLayout(6, 0));
-        header.setOpaque(false);
-
-        JBLabel titleLbl = new JBLabel("▸ " + displayTitle);
-        titleLbl.setFont(getChatSmallFont().deriveFont(Font.BOLD));
-        titleLbl.setForeground(MUTED_TEXT);
-        header.add(titleLbl, BorderLayout.CENTER);
-
-        JBLabel toggleLbl = new JBLabel("Show");
-        toggleLbl.setFont(getChatSmallFont());
-        toggleLbl.setForeground(MUTED_TEXT);
-        header.add(toggleLbl, BorderLayout.EAST);
-        header.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        header.setToolTipText("Click to expand or collapse model reasoning");
-
-        JPanel bodyWrap = new JPanel(new BorderLayout());
-        bodyWrap.setOpaque(false);
-        bodyWrap.setBorder(new CompoundBorder(
-                BorderFactory.createMatteBorder(1, 0, 0, 0, CARD_BORDER),
-                JBUI.Borders.empty(6, 2, 2, 2)
-        ));
-        JBTextArea area = createReadOnlyArea(reasoning, THOUGHT_BG, false);
-        area.setForeground(MUTED_TEXT);
-        area.setFont(getChatBodyFont(Font.PLAIN).deriveFont((float) Math.max(11, chatFontSize - 1)));
-        bodyWrap.add(area, BorderLayout.CENTER);
-        bodyWrap.setVisible(false);
-
-        header.addMouseListener(new MouseAdapter() {
-            @Override
-            public void mouseClicked(MouseEvent e) {
-                boolean next = !bodyWrap.isVisible();
-                bodyWrap.setVisible(next);
-                titleLbl.setText((next ? "▾ " : "▸ ") + displayTitle);
-                toggleLbl.setText(next ? "Hide" : "Show");
-                card.revalidate();
-                card.repaint();
-                transcriptPanel.revalidate();
-            }
-        });
-
-        card.add(header, BorderLayout.NORTH);
-        card.add(bodyWrap, BorderLayout.CENTER);
         appendCard(card);
     }
 
@@ -2788,7 +2732,6 @@ public final class AgentPanel extends JPanel implements Disposable {
     private void clearActiveStreamCard() {
         Runnable clear = () -> {
             if (activeStreamCard != null) {
-                activeStreamCard.stopTimer();
                 transcriptPanel.remove(activeStreamCard);
                 activeStreamCard = null;
             }
@@ -3039,88 +2982,13 @@ public final class AgentPanel extends JPanel implements Disposable {
     }
 
     private final class LiveStreamCard extends RoundedPanel {
-        private static final int MAX_LIVE_REASONING_CHARS = 12_000;
-
-        private final long startedAtMs;
-        private final Timer elapsedTimer;
-
-        private final JPanel reasoningSection;
-        private final JBLabel reasoningHeaderLabel;
-        private final JBLabel reasoningToggleLabel;
-        private final JBTextArea reasoningArea;
-        private final JBScrollPane reasoningScroll;
-        private final StringBuilder reasoningBuffer = new StringBuilder();
-        private boolean reasoningCollapsedByUser = false;
-        private boolean reasoningFinished = false;
-
-        private final JPanel contentSection;
         private final JBTextArea contentArea;
         private final StringBuilder contentBuffer = new StringBuilder();
 
         LiveStreamCard() {
             super(new BorderLayout(0, 6), ASSISTANT_BG, CARD_BORDER, 10);
-            this.startedAtMs = System.currentTimeMillis();
             setBorder(JBUI.Borders.empty(10, 12));
             setAlignmentX(Component.LEFT_ALIGNMENT);
-
-            // Live reasoning section (shown once reasoning tokens arrive)
-            reasoningSection = new JPanel(new BorderLayout(0, 4));
-            reasoningSection.setOpaque(false);
-            reasoningSection.setVisible(false);
-
-            JPanel reasoningHeader = new JPanel(new BorderLayout(6, 0));
-            reasoningHeader.setOpaque(false);
-            reasoningHeader.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-            reasoningHeader.setToolTipText("Click to hide or show live reasoning");
-
-            reasoningHeaderLabel = new JBLabel("Thinking · 0s", AnimatedIcon.Default.INSTANCE, JBLabel.LEFT);
-            reasoningHeaderLabel.setFont(getChatSmallFont().deriveFont(Font.BOLD));
-            reasoningHeaderLabel.setForeground(MUTED_TEXT);
-
-            reasoningToggleLabel = new JBLabel("▾ Hide");
-            reasoningToggleLabel.setFont(getChatSmallFont());
-            reasoningToggleLabel.setForeground(MUTED_TEXT);
-
-            reasoningHeader.add(reasoningHeaderLabel, BorderLayout.CENTER);
-            reasoningHeader.add(reasoningToggleLabel, BorderLayout.EAST);
-
-            reasoningArea = new JBTextArea();
-            reasoningArea.setEditable(false);
-            reasoningArea.setLineWrap(true);
-            reasoningArea.setWrapStyleWord(true);
-            reasoningArea.setFont(getChatBodyFont(Font.PLAIN).deriveFont((float) Math.max(11, chatFontSize - 1)));
-            reasoningArea.setBackground(THOUGHT_BG);
-            reasoningArea.setForeground(MUTED_TEXT);
-            reasoningArea.setBorder(JBUI.Borders.empty(6, 8));
-
-            reasoningScroll = new JBScrollPane(
-                    reasoningArea,
-                    ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
-                    ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
-            );
-            reasoningScroll.setBorder(BorderFactory.createLineBorder(CARD_BORDER));
-            reasoningScroll.setPreferredSize(new Dimension(240, JBUI.scale(96)));
-            reasoningScroll.setMaximumSize(new Dimension(Integer.MAX_VALUE, JBUI.scale(130)));
-
-            reasoningHeader.addMouseListener(new MouseAdapter() {
-                @Override
-                public void mouseClicked(MouseEvent e) {
-                    boolean next = !reasoningScroll.isVisible();
-                    reasoningCollapsedByUser = !next;
-                    reasoningScroll.setVisible(next);
-                    reasoningToggleLabel.setText(next ? "▾ Hide" : "▸ Show");
-                    revalidate();
-                    transcriptPanel.revalidate();
-                }
-            });
-
-            reasoningSection.add(reasoningHeader, BorderLayout.NORTH);
-            reasoningSection.add(reasoningScroll, BorderLayout.CENTER);
-
-            // Live assistant content section (shown once visible text tokens arrive)
-            contentSection = new JPanel(new BorderLayout(0, 6));
-            contentSection.setOpaque(false);
-            contentSection.setVisible(false);
 
             JBLabel senderLabel = new JBLabel("O2", AnimatedIcon.Default.INSTANCE, JBLabel.LEFT);
             senderLabel.setFont(getChatSmallFont().deriveFont(Font.BOLD));
@@ -3135,72 +3003,17 @@ public final class AgentPanel extends JPanel implements Disposable {
             contentArea.setForeground(UIUtil.getLabelForeground());
             contentArea.setBorder(JBUI.Borders.empty());
 
-            contentSection.add(senderLabel, BorderLayout.NORTH);
-            contentSection.add(contentArea, BorderLayout.CENTER);
-
-            add(reasoningSection, BorderLayout.NORTH);
-            add(contentSection, BorderLayout.CENTER);
-
-            elapsedTimer = new Timer(1000, e -> {
-                if (!reasoningFinished && reasoningSection.isVisible()) {
-                    long sec = Math.max(0L, (System.currentTimeMillis() - startedAtMs) / 1000L);
-                    reasoningHeaderLabel.setText("Thinking · " + sec + "s");
-                }
-            });
-            elapsedTimer.setRepeats(true);
-            elapsedTimer.start();
-        }
-
-        void appendReasoning(String chunk) {
-            if (chunk == null || chunk.isEmpty()) {
-                return;
-            }
-            reasoningBuffer.append(chunk);
-            if (reasoningBuffer.length() > MAX_LIVE_REASONING_CHARS) {
-                reasoningBuffer.delete(0, reasoningBuffer.length() - MAX_LIVE_REASONING_CHARS);
-            }
-            boolean revealed = !reasoningSection.isVisible();
-            if (revealed) {
-                reasoningSection.setVisible(true);
-            }
-            reasoningArea.setText(reasoningBuffer.toString());
-            reasoningArea.setCaretPosition(reasoningArea.getDocument().getLength());
-            if (revealed) {
-                revalidate();
-                transcriptPanel.revalidate();
-            }
+            add(senderLabel, BorderLayout.NORTH);
+            add(contentArea, BorderLayout.CENTER);
         }
 
         void appendContent(String chunk) {
             if (chunk == null || chunk.isEmpty()) {
                 return;
             }
-            boolean needsRevalidate = false;
-            if (reasoningSection.isVisible() && !reasoningFinished) {
-                reasoningFinished = true;
-                long sec = Math.max(1L, (System.currentTimeMillis() - startedAtMs) / 1000L);
-                reasoningHeaderLabel.setIcon(null);
-                reasoningHeaderLabel.setText("▸ Thought · " + sec + "s");
-                if (!reasoningCollapsedByUser) {
-                    reasoningScroll.setVisible(false);
-                    reasoningToggleLabel.setText("▸ Show");
-                    needsRevalidate = true;
-                }
-            }
-            if (!contentSection.isVisible()) {
-                contentSection.setVisible(true);
-                needsRevalidate = true;
-            }
             contentBuffer.append(chunk);
             contentArea.setText(contentBuffer.toString());
-            if (needsRevalidate) {
-                revalidate();
-            }
             transcriptPanel.revalidate();
-        }
-
-        void stopTimer() {
-            elapsedTimer.stop();
         }
     }
 
@@ -3221,7 +3034,6 @@ public final class AgentPanel extends JPanel implements Disposable {
         private final StringBuilder pendingOutput = new StringBuilder();
         private final AtomicBoolean outputFlushScheduled = new AtomicBoolean(false);
         private final Object streamLock = new Object();
-        private final StringBuilder pendingReasoning = new StringBuilder();
         private final StringBuilder pendingContent = new StringBuilder();
         private final AtomicBoolean streamFlushScheduled = new AtomicBoolean(false);
 
@@ -3255,20 +3067,8 @@ public final class AgentPanel extends JPanel implements Disposable {
         @Override
         public void onStreamStarted() {
             synchronized (streamLock) {
-                pendingReasoning.setLength(0);
                 pendingContent.setLength(0);
             }
-        }
-
-        @Override
-        public void onReasoningDelta(String delta) {
-            if (delta == null || delta.isEmpty() || isStale()) {
-                return;
-            }
-            synchronized (streamLock) {
-                pendingReasoning.append(delta);
-            }
-            scheduleStreamFlush();
         }
 
         @Override
@@ -3279,32 +3079,19 @@ public final class AgentPanel extends JPanel implements Disposable {
             synchronized (streamLock) {
                 pendingContent.append(delta);
             }
-            scheduleStreamFlush();
-        }
-
-        private void scheduleStreamFlush() {
             if (streamFlushScheduled.compareAndSet(false, true)) {
                 SwingUtilities.invokeLater(() -> {
                     streamFlushScheduled.set(false);
-                    String rBatch;
                     String cBatch;
                     synchronized (streamLock) {
-                        rBatch = pendingReasoning.toString();
                         cBatch = pendingContent.toString();
-                        pendingReasoning.setLength(0);
                         pendingContent.setLength(0);
                     }
-                    if (isStale() || (rBatch.isEmpty() && cBatch.isEmpty())) {
+                    if (isStale() || cBatch.isEmpty()) {
                         return;
                     }
                     boolean shouldScroll = isNearBottom();
-                    LiveStreamCard card = ensureActiveStreamCard();
-                    if (!rBatch.isEmpty()) {
-                        card.appendReasoning(rBatch);
-                    }
-                    if (!cBatch.isEmpty()) {
-                        card.appendContent(cBatch);
-                    }
+                    ensureActiveStreamCard().appendContent(cBatch);
                     if (shouldScroll) {
                         scrollToBottom();
                     }
@@ -3313,26 +3100,8 @@ public final class AgentPanel extends JPanel implements Disposable {
         }
 
         @Override
-        public void onReasoningComplete(String reasoning, long durationMs) {
-            if (reasoning == null || reasoning.isBlank()) {
-                return;
-            }
-            String title = durationMs >= 1000L
-                    ? "Reasoning (" + (durationMs / 1000L) + "s)"
-                    : "Reasoning";
-            SwingUtilities.invokeLater(() -> {
-                if (!isStale()) {
-                    clearActiveStreamCard();
-                    addReasoningCard(title, reasoning);
-                    recordAndPersist(ChatHistoryStore.ItemKind.THOUGHT, title, reasoning, true);
-                }
-            });
-        }
-
-        @Override
         public void onStreamFinished() {
             synchronized (streamLock) {
-                pendingReasoning.setLength(0);
                 pendingContent.setLength(0);
             }
             SwingUtilities.invokeLater(() -> {

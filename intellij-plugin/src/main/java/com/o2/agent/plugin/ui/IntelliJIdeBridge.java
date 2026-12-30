@@ -169,7 +169,7 @@ public final class IntelliJIdeBridge implements IdeWorkspaceBridge {
             if (ApplicationManager.getApplication().isDispatchThread()) {
                 writeTask.run();
             } else {
-                ApplicationManager.getApplication().invokeAndWait(writeTask, ModalityState.any());
+                ApplicationManager.getApplication().invokeAndWait(writeTask, ModalityState.nonModal());
             }
         } catch (Exception e) {
             return false;
